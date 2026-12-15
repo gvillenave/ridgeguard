@@ -25,10 +25,9 @@ ufw_rules_conflict() {
                 $0 ~ /^Added user rules/ || $0 ~ /^[[:space:]]*\(None\)[[:space:]]*$/) next
             if ($1 != "ufw") { conflict = 1; next }
             if ($2 == "route") next
-            action = 0
-            for (i = 2; i <= NF; i++)
-                if ($i == "deny" || $i == "reject") { action = i; break }
-            if (!action) next
+            # The action follows ufw. Comment words are never actions.
+            if ($2 != "deny" && $2 != "reject") next
+            action = 2
             if ($(action + 1) == "out") next
             destination = ""; protocol = ""; have_to = 0
             for (i = action + 1; i <= NF; i++) {
@@ -48,6 +47,7 @@ ufw_rules_conflict() {
         }
         format == "status" {
             for (i = 1; i <= NF; i++) {
+                if ($i == "#") break
                 if ($i != "DENY" && $i != "REJECT") continue
                 if ($(i + 1) == "OUT" || $(i + 1) == "FWD") next
                 if (overlaps($1)) conflict = 1

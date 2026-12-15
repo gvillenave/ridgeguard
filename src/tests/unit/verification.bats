@@ -56,6 +56,7 @@ curl() { echo unknown; }
 docker() { return 0; }
 EOF
     cat > "$TEST_TMP/lib/ssh.sh" <<'EOF'
+ssh_validate_connection() { return 0; }
 ssh_configured_ports() {
     [[ "${MOCK_CONFIG_FAIL:-0}" == 0 ]] || return 1
     printf '%s\n' 2222 2200

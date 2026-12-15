@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run only inside the disposable regression container.
 set -euo pipefail
+export SSH_CONNECTION='127.0.0.1 50000 127.0.0.1 2222'
 
 # shellcheck source=/dev/null
 source /probe/lib/common.sh

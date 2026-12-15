@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Source after ssh.sh. Recovery files belong only to this transaction.
 
-ssh_activation_socket_endpoints() {
+ssh_activation_socket_snapshot() {
     local listeners group
     group="$(systemctl show ssh.socket --property=ControlGroup --value)" || return 1
     [[ "$group" == /* && "$group" != *[[:space:]]* ]] || return 1
@@ -9,8 +9,39 @@ ssh_activation_socket_endpoints() {
     # Listen= describes the reloaded unit, not necessarily its open sockets.
     # The kernel cgroup identifies sockets even after a generator changes Listen=.
     awk -v group="cgroup:$group" '
-        {for (i=1; i<=NF; i++) if ($i == group) {print $4; break}}
+        {
+            owned=0; v6only="unknown"
+            for (i=1; i<=NF; i++) {
+                if ($i == group) owned=1
+                if ($i ~ /^v6only:[01]$/) {split($i, value, ":"); v6only=value[2]}
+            }
+            if (owned) print $4, v6only
+        }
     ' <<< "$listeners" | sort -u
+}
+
+ssh_activation_socket_endpoints() {
+    local snapshot
+    snapshot="$(ssh_activation_socket_snapshot)" || return 1
+    awk '{print $1}' <<< "$snapshot"
+}
+
+# Reload before this check so pending local drop-ins are also visible.
+# systemd merges drop-ins by basename, across all unit search paths.
+ssh_activation_check_precedence() {
+    local unit="$1" managed="$2" paths path name
+    local LC_ALL=C
+    local -a dropins
+    paths="$(systemctl show "$unit" --property=DropInPaths --value)" || return 1
+    read -r -a dropins <<< "$paths"
+    for path in "${dropins[@]}"; do
+        [[ "$path" == /* && "$path" != *\\* ]] || return 1
+        name="${path##*/}"
+        if [[ "$name" == "${managed##*/}" || "$name" > "${managed##*/}" ]]; then
+            error "SSH recovery override can be superseded by $path; SSH was not stopped"
+            return 1
+        fi
+    done
 }
 
 ssh_activation_service_endpoints() {
@@ -107,6 +138,7 @@ ssh_activation_copy_config() {
 
 ssh_activation_prepare() {
     local unit state endpoint exec_start environment_files environment socket_state=0
+    local snapshot v6only bind_mode=""
     SSH_RECOVERY_DIR=/etc/ssh/ridgeguard-activation-recovery
     SSH_RECOVERY_SOCKET=/etc/systemd/system/ssh.socket.d/zzzz-ridgeguard-recovery.conf
     SSH_RECOVERY_SERVICE="/etc/systemd/system/$SSH_SERVICE.d/zzzz-ridgeguard-recovery.conf"
@@ -135,7 +167,25 @@ ssh_activation_prepare() {
         esac
     done
     if [[ "$SSH_OLD_SOCKET_ACTIVE" == 1 ]]; then
-        SSH_OLD_ENDPOINTS="$(ssh_activation_socket_endpoints)" || return 1
+        snapshot="$(ssh_activation_socket_snapshot)" || return 1
+        SSH_OLD_ENDPOINTS="$(awk '{print $1}' <<< "$snapshot")"
+        while read -r endpoint v6only; do
+            [[ "$endpoint" == \[* || "$endpoint" == \*:* ]] || continue
+            case "$v6only" in
+                0) state=both ;;
+                1) state=ipv6-only ;;
+                *) error "Cannot prove SSH socket IPv6 semantics; SSH was not stopped"; return 1 ;;
+            esac
+            [[ -z "$bind_mode" || "$bind_mode" == "$state" ]] || {
+                error "Mixed SSH socket IPv6 semantics need manual recovery; SSH was not stopped"
+                return 1
+            }
+            bind_mode="$state"
+            if [[ "$v6only" == 0 && "$endpoint" != '[::]:'* && "$endpoint" != \*:* ]]; then
+                error "Non-wildcard dual-stack SSH socket needs manual recovery; SSH was not stopped"
+                return 1
+            fi
+        done <<< "$snapshot"
     elif [[ "$SSH_OLD_SERVICE_ACTIVE" == 1 ]]; then
         SSH_OLD_ENDPOINTS="$(ssh_activation_service_endpoints)" || return 1
     else
@@ -144,7 +194,24 @@ ssh_activation_prepare() {
     fi
     [[ -n "$SSH_OLD_ENDPOINTS" ]] || return 1
     SSH_OLD_ENDPOINTS="$(awk '{sub(/^\*:/, "[::]:"); print}' <<< "$SSH_OLD_ENDPOINTS")"
-    ssh_activation_check_policy "$SSH_OLD_ENDPOINTS" || {
+    SSH_OLD_BIND_IPV6_ONLY="${bind_mode:-ipv6-only}"
+    SSH_RECOVERY_ENDPOINTS="$SSH_OLD_ENDPOINTS"
+    if [[ "$bind_mode" == both ]]; then
+        # OpenSSH uses IPv6-only sockets. Its standalone fallback needs a
+        # separate IPv4 wildcard for each dual-stack systemd wildcard.
+        while IFS= read -r endpoint; do
+            if [[ "$endpoint" == '[::]:'* ]]; then
+                SSH_RECOVERY_ENDPOINTS+=$'\n'"0.0.0.0:${endpoint##*:}"
+            fi
+        done <<< "$SSH_OLD_ENDPOINTS"
+        SSH_RECOVERY_ENDPOINTS="$(sort -u <<< "$SSH_RECOVERY_ENDPOINTS")"
+    fi
+    systemctl daemon-reload || return 1
+    ssh_activation_check_precedence "$SSH_SERVICE" "$SSH_RECOVERY_SERVICE" || return 1
+    if [[ "$socket_state" == 0 ]]; then
+        ssh_activation_check_precedence ssh.socket "$SSH_RECOVERY_SOCKET" || return 1
+    fi
+    ssh_activation_check_policy "$SSH_RECOVERY_ENDPOINTS" || {
         error "Recovery endpoints do not permit safe root access; SSH was not stopped"
         return 1
     }
@@ -175,10 +242,10 @@ ssh_activation_prepare() {
     mkdir -m 700 "$SSH_RECOVERY_DIR" || return 1
     while IFS= read -r endpoint; do
         printf 'ListenAddress %s\n' "$endpoint"
-    done <<< "$SSH_OLD_ENDPOINTS" > "$SSH_RECOVERY_DIR/sshd_config" || return 1
+    done <<< "$SSH_RECOVERY_ENDPOINTS" > "$SSH_RECOVERY_DIR/sshd_config" || return 1
     if ! ssh_activation_copy_config /etc/ssh/sshd_config >> "$SSH_RECOVERY_DIR/sshd_config" ||
        ! sshd -t -f "$SSH_RECOVERY_DIR/sshd_config" ||
-       ! ssh_activation_check_policy "$SSH_OLD_ENDPOINTS" "$SSH_RECOVERY_DIR/sshd_config"; then
+       ! ssh_activation_check_policy "$SSH_RECOVERY_ENDPOINTS" "$SSH_RECOVERY_DIR/sshd_config"; then
         rm -f "$SSH_RECOVERY_DIR/sshd_config"
         rmdir "$SSH_RECOVERY_DIR"
         error "Cannot prepare a policy-preserving SSH recovery; SSH was not stopped"
@@ -205,6 +272,7 @@ ssh_activation_recover() {
         mkdir -p "$(dirname "$SSH_RECOVERY_SOCKET")" || return 1
         {
             printf '# Managed by RidgeGuard after failed SSH activation.\n[Socket]\nListenStream=\n'
+            printf 'BindIPv6Only=%s\n' "$SSH_OLD_BIND_IPV6_ONLY"
             while IFS= read -r endpoint; do
                 printf 'ListenStream=%s\n' "$endpoint"
             done <<< "$SSH_OLD_ENDPOINTS"

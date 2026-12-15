@@ -49,6 +49,70 @@ ssh_valid_ipv6() {
     fi
 }
 
+# Without a client context, prove that no conditional policy can apply.
+# Refuse all Match blocks and Include scopes outside the standard drop-ins.
+ssh_context_independent_config() {
+    local main="${1:-/etc/ssh/sshd_config}" directory="${2:-/etc/ssh/sshd_config.d}" file
+    local -a files=("$main")
+    [[ -f "$main" && -r "$main" ]] || return 1
+    for file in "$directory"/*.conf; do
+        [[ -e "$file" || -L "$file" ]] || continue
+        [[ -f "$file" && -r "$file" ]] || return 1
+        files+=("$file")
+    done
+    for file in "${files[@]}"; do
+        awk -v main="$main" -v file="$file" -v include="$directory/*.conf" '
+            {
+                line = $0
+                sub(/^[[:space:]]+/, "", line)
+                if (line == "" || line ~ /^#/) next
+                # Read only a plain keyword. Do not normalize quoted or
+                # escaped text into a different directive or Include path.
+                if (!match(line, /^[a-zA-Z][a-zA-Z0-9]*/)) exit 1
+                directive = tolower(substr(line, 1, RLENGTH))
+                rest = substr(line, RLENGTH + 1)
+                if (rest != "" && rest !~ /^[[:space:]=]/) exit 1
+                sub(/^[[:space:]]+/, "", rest)
+                if (rest ~ /^=/) {
+                    rest = substr(rest, 2)
+                    sub(/^[[:space:]]+/, "", rest)
+                }
+                if (directive == "match") exit 1
+                if (directive == "include") {
+                    if (file != main) exit 1
+                    split(rest, fields, /[[:space:]]+/)
+                    if (fields[1] != include) exit 1
+                    rest = substr(rest, length(fields[1]) + 1)
+                    sub(/^[[:space:]]+/, "", rest)
+                    # A comment needs whitespace before its #. Embedded #
+                    # characters belong to the path and must remain intact.
+                    if (rest != "" && rest !~ /^#/) exit 1
+                }
+            }
+        ' "$file" || return 1
+    done
+}
+
+# Preserve this value explicitly through sudo when Match rules exist.
+ssh_validate_connection() {
+    local client client_port server server_port
+    if [[ -z "${SSH_CONNECTION:-}" ]]; then
+        ssh_context_independent_config && return 0
+        error "Cannot prove SSH policy without client context; use sudo env SSH_CONNECTION=\"\$SSH_CONNECTION\""
+        return 1
+    fi
+    if [[ ! "$SSH_CONNECTION" =~ ^([^[:space:]]+)[[:blank:]]+([0-9]+)[[:blank:]]+([^[:space:]]+)[[:blank:]]+([0-9]+)$ ]]; then
+        error "Invalid SSH_CONNECTION"; return 1
+    fi
+    client="${BASH_REMATCH[1]}" client_port="${BASH_REMATCH[2]}"
+    server="${BASH_REMATCH[3]}" server_port="${BASH_REMATCH[4]}"
+    if ! { ssh_valid_ipv4 "$client" || ssh_valid_ipv6 "$client"; } ||
+       ! { ssh_valid_ipv4 "$server" || ssh_valid_ipv6 "$server"; } ||
+       ! ssh_valid_port "$client_port" || ! ssh_valid_port "$server_port"; then
+        error "Invalid SSH_CONNECTION"; return 1
+    fi
+}
+
 ssh_listen_endpoint_port() {
     local endpoint="$1" host port
     if [[ "$endpoint" =~ ^\[([^][]+)\]:([0-9]+)$ ]]; then
@@ -438,21 +502,17 @@ ssh_check_root_account() {
 }
 
 ssh_check_root_access() {
-    local client client_port server server_port extra endpoints endpoint local_address port
+    local client client_port server server_port endpoints endpoint local_address port
+    ssh_validate_connection || return 1
+    client=127.0.0.1 server=""
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        read -r client client_port server server_port <<< "$SSH_CONNECTION"
+    fi
     ssh_validate_root_keys || return 1
     if [[ "${1:-}" == --pending-hardening ]]; then
         # Module 03 sets PAM and key policy. Do not require its old settings.
         ssh_check_root_account yes
         return $?
-    fi
-    client=127.0.0.1
-    server=""
-    if [[ -n "${SSH_CONNECTION:-}" ]]; then
-        read -r client client_port server server_port extra <<< "$SSH_CONNECTION"
-        if [[ -z "$client" || -z "$server" || -n "$extra" ]] ||
-           ! ssh_valid_port "$client_port" || ! ssh_valid_port "$server_port"; then
-            error "Invalid SSH_CONNECTION"; return 1
-        fi
     fi
     endpoints="$(ssh_configured_endpoints)" || return 1
     while IFS= read -r endpoint; do
@@ -486,8 +546,10 @@ ssh_check_root_policy() {
     config="$(sshd -T -C "$context")" || { error "Cannot check root SSH policy"; return 1; }
     if ! grep -qx 'pubkeyauthentication yes' <<< "$config" ||
        ! grep -Eq '^permitrootlogin (yes|prohibit-password|without-password)$' <<< "$config" ||
-       ! grep -Eq '^authorizedkeysfile (.* )?(/root/\.ssh/authorized_keys|\.ssh/authorized_keys|%h/\.ssh/authorized_keys)( |$)' <<< "$config"; then
-        error "SSH policy does not permit the root authorized_keys path"
+       ! grep -Eq '^authorizedkeysfile (/root/\.ssh/authorized_keys|\.ssh/authorized_keys|%h/\.ssh/authorized_keys)( |$)' <<< "$config"; then
+        # An earlier file can accept the same key with a forced command.
+        # Check only the supported first path; do not guess at other files.
+        error "SSH policy must use the root authorized_keys path first"
         return 1
     fi
     if [[ "${4:-}" == --hardened ]] &&

@@ -113,6 +113,8 @@ case "$DOCKER_MODE" in
 esac
 
 require_root
+ssh_validate_connection
+export SSH_CONNECTION
 check_os
 
 # Collect modules in sorted order

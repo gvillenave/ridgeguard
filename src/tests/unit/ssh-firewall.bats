@@ -140,6 +140,28 @@ teardown() {
     grep -q '^ufw --force enable$' "$COMMAND_LOG"
 }
 
+@test "UFW ignores deny and reject words in allow and limit comments" {
+    export MOCK_UFW_ADDED=$'ufw allow 2222/tcp comment \'allow admin deny scans reject attempts\'\nufw limit 2200/tcp comment \'deny reject scans\''
+    run bash "$TEST_TMP/modules/04-ufw-setup.sh"
+    [[ "$status" -eq 0 ]]
+    grep -q '^ufw --force enable$' "$COMMAND_LOG"
+}
+
+@test "UFW still rejects a real deny with a misleading allow comment" {
+    export MOCK_UFW_ADDED="ufw deny 2222/tcp comment 'allow admin'"
+    run bash "$TEST_TMP/modules/04-ufw-setup.sh"
+    [[ "$status" -ne 0 ]]
+    [[ "$(cat "$COMMAND_LOG")" == $'resolve\ncheck-root-access\nufw show added' ]]
+}
+
+@test "UFW verification ignores action words after the status comment marker" {
+    source "$TEST_TMP/lib/firewall.sh"
+    run ufw_rules_conflict 2222 status <<< '2222/tcp ALLOW IN Anywhere # allow admin DENY REJECT scans'
+    [[ "$status" -eq 1 ]]
+    run ufw_rules_conflict 2222 status <<< '2222/tcp DENY IN Anywhere # allow admin'
+    [[ "$status" -eq 0 ]]
+}
+
 @test "UFW refuses unreadable saved rules without rule changes" {
     export MOCK_UFW_INSPECT_FAIL=1
     run bash "$TEST_TMP/modules/04-ufw-setup.sh"

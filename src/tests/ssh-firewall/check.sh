@@ -66,3 +66,10 @@ UFW_ADDED="$(LC_ALL=C ufw show added)"
 LISTENERS="$(ss -H -ltn)"
 ufw_allows_port 2222
 echo "PASS: unrelated and outbound deny rules do not block inbound SSH setup."
+
+ufw allow 2222/tcp comment 'allow admin deny scans reject attempts'
+bash modules/04-ufw-setup.sh
+UFW_STATUS="$(LC_ALL=C ufw status)"
+UFW_ADDED="$(LC_ALL=C ufw show added)"
+ufw_allows_port 2222
+echo "PASS: deny and reject words in allow comments do not block setup or verification."

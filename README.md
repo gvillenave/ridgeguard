@@ -25,8 +25,8 @@ Automated toolset for bootstrapping a fresh Ubuntu 26.04 server with security ha
 ## Prerequisites
 
 - Fresh Ubuntu 26.04 LTS (or later) server. Other releases are refused unless `RIDGEGUARD_ALLOW_UNSUPPORTED_OS=1` is set.
-- Root access via SSH
-- Active SSH connection
+- Root privileges through sudo or root login
+- Active SSH connection recommended. Console use requires unconditional SSH policy.
 
 ## Installation
 
@@ -36,7 +36,7 @@ Download the latest `.deb` from [GitHub Releases](https://github.com/cedarcipher
 
 ```bash
 sudo dpkg -i ridgeguard_*.deb
-sudo ridgeguard
+sudo env SSH_CONNECTION="$SSH_CONNECTION" ridgeguard
 ```
 
 ### From source
@@ -44,26 +44,26 @@ sudo ridgeguard
 ```bash
 git clone https://github.com/cedarcipher/ridgeguard.git
 cd ridgeguard/src
-sudo bash setup.sh
+sudo env SSH_CONNECTION="$SSH_CONNECTION" bash setup.sh
 ```
 
 ## Quick Start
 
 ```bash
-sudo bash setup.sh
+sudo env SSH_CONNECTION="$SSH_CONNECTION" bash setup.sh
 ```
 
 The default setup installs rootful Docker. The script asks whether to install the optional tools (Dokploy, lazydocker). Both default to "no". Without a TTY, both are skipped. Flags override the prompts:
 
 ```bash
-sudo bash setup.sh --dokploy --lazydocker     # include both optional tools
-sudo bash setup.sh --no-dokploy --no-lazydocker
+sudo env SSH_CONNECTION="$SSH_CONNECTION" bash setup.sh --dokploy --lazydocker
+sudo env SSH_CONNECTION="$SSH_CONNECTION" bash setup.sh --no-dokploy --no-lazydocker
 ```
 
 ### Prepare a server for Coolify
 
 ```bash
-sudo bash setup.sh --coolify
+sudo env SSH_CONNECTION="$SSH_CONNECTION" bash setup.sh --coolify
 ```
 
 Then install Coolify with its official installer. `--coolify` does this:
@@ -99,7 +99,7 @@ You can also set `DOCKER_MODE=rootful|rootless|none` in the environment.
 If the setup was interrupted or a step failed, resume from any step:
 
 ```bash
-sudo bash setup.sh --from 6
+sudo env SSH_CONNECTION="$SSH_CONNECTION" bash setup.sh --from 6
 ```
 
 ## Run Individual Modules
@@ -107,7 +107,7 @@ sudo bash setup.sh --from 6
 Each module can be run standalone:
 
 ```bash
-sudo bash modules/04-ufw-setup.sh
+sudo env SSH_CONNECTION="$SSH_CONNECTION" bash modules/04-ufw-setup.sh
 ```
 
 ## What Gets Configured
@@ -139,11 +139,20 @@ Setup preserves these restrictions and stops if no suitable key remains.
 The first entry for a key identity controls its eligibility. Later duplicates
 cannot override an earlier restriction. Keys must also satisfy the effective
 algorithm, minimum RSA size, and revocation policy on each target listener.
+The validated root key file must be the first `AuthorizedKeysFile` path.
+Setup refuses earlier paths because their key restrictions can take precedence.
 Binary key files and server-side forced commands stop administrative setup.
 Key expiry must include an explicit `Z` or `UTC` suffix. Setup does not infer
 the SSH daemon's timezone from the caller's environment.
 With `UseDNS yes`, setup requires a forward-confirmed client hostname.
 Uncertain name resolution stops setup instead of bypassing `Match Host` rules.
+Preserve the original `SSH_CONNECTION` through sudo as shown above. Setup
+validates its numeric addresses and ports. It does not derive a remote client
+from localhost. Without this context, setup permits only configurations with
+no `Match` blocks and only the exact, unquoted
+`Include /etc/ssh/sshd_config.d/*.conf` path, without nested Includes.
+Quoted or escaped Include syntax requires client context. Console users must
+review conditional policies before setup.
 It reports expired accounts and forced password changes without clearing them.
 It handles both SSH socket activation and service startup at boot.
 If replacement activation fails, setup restores the working listener and
@@ -153,6 +162,9 @@ Recovery keeps a private configuration copy under
 the next boot. Review these files with console access available before a retry;
 do not remove them blindly. Custom service commands, SSH options, ambiguous
 Include scope, or existing recovery files stop activation before SSH is stopped.
+Unit drop-ins that can override recovery also stop activation. Recovery preserves
+dual-stack socket behavior across a service-only boot. Unknown or mixed IPv6
+socket behavior requires manual review before activation.
 Verification checks these prerequisites, but it cannot prove that your own
 private key works from your network. Keep the current session open until a
 second, fresh connection succeeds.

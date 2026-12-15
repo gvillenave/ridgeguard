@@ -153,6 +153,8 @@ Unresolved restrictions stop access-sensitive steps.
 The first occurrence of a key identity controls its eligibility. A later
 unrestricted duplicate cannot override a forced command. Candidate keys must
 satisfy the effective algorithm, minimum RSA size, and revocation policy.
+The validated root key file must be the first `AuthorizedKeysFile` path.
+Setup refuses earlier paths whose key restrictions can take precedence.
 Binary key files are rejected. Key expiry requires an explicit UTC suffix;
 the caller's timezone does not establish the daemon's timezone.
 
@@ -175,6 +177,9 @@ or an unresolved root access blocker restores all edited SSH files.
 With DNS enabled, checks use a forward-confirmed client hostname. Uncertain
 resolution stops setup. A server-side forced command also prevents a general
 administrative access claim.
+The caller must preserve `SSH_CONNECTION` through sudo for conditional policy.
+Without client context, setup requires a provably unconditional configuration.
+It does not use localhost as evidence for remote conditional policy.
 
 A stolen private key authorized for root still grants immediate root access. The impact is critical; the overall risk is high.
 
@@ -237,6 +242,9 @@ Setup checks root access before it changes SSH units. It preserves socket
 activation where configured, regenerates socket settings, enables a boot
 entrypoint, and checks that configured ports listen.
 Failed replacement activation restores the working listener and returns failure.
+Preflight refuses unit drop-ins that can override the recovery files.
+Recovery preserves dual-stack socket behavior in the standalone daemon fallback.
+Unknown or mixed IPv6 socket behavior stops activation before SSH stops.
 These checks do not prove access from every client or route.
 
 ### Module 11 — Docker User

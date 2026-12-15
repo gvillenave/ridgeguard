@@ -6,7 +6,7 @@ setup() {
     source "$PROJECT_DIR/lib/ssh.sh"
     TEST_TMP="$(mktemp -d)"
     export TEST_TMP
-    unset SSH_CONNECTION
+    export SSH_CONNECTION='192.0.2.10 50000 192.0.2.20 22'
     CONFIG=$'port 22\nport 2222\nlistenaddress 0.0.0.0:22\nlistenaddress [::]:2222\nlistenaddress [::]:22'
     SOCKET_ACTIVE=0
     SOCKET_ENABLED=0
@@ -151,6 +151,75 @@ teardown() {
         run ssh_required_ports
         [ "$status" -ne 0 ]
     done
+}
+
+@test "connection validation rejects invalid addresses injected fields and extra lines" {
+    local value
+    for value in 'host 50000 192.0.2.20 22' '192.0.2.10 50000 server 22' \
+        '999.0.0.1 50000 192.0.2.20 22' '192.0.2.10 0 192.0.2.20 22' \
+        '192.0.2.10 50000 192.0.2.20 65536' '192.0.2.10 50000 192.0.2.20 22 extra' \
+        $'192.0.2.10 50000 192.0.2.20 22\nignored'; do
+        SSH_CONNECTION="$value"
+        run ssh_validate_connection
+        [ "$status" -ne 0 ]
+    done
+    SSH_CONNECTION='2001:db8::10 50000 2001:db8::20 22'
+    run ssh_validate_connection
+    [ "$status" -eq 0 ]
+}
+
+@test "missing context cannot bypass conditional root policy through localhost" {
+    unset SSH_CONNECTION
+    ssh_context_independent_config() { return 1; }
+    sshd() { touch "$TEST_TMP/sshd-called"; }
+    run ssh_check_root_access --pending-hardening
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Cannot prove SSH policy without client context"* ]]
+    [ ! -e "$TEST_TMP/sshd-called" ]
+}
+
+@test "console policy accepts only standard includes without any Match blocks" {
+    mkdir "$TEST_TMP/dropins"
+    printf 'Include %s/*.conf\nPasswordAuthentication yes\n' "$TEST_TMP/dropins" > "$TEST_TMP/main"
+    printf '# Match Address 192.0.2.0/24\nUseDNS no\n' > "$TEST_TMP/dropins/test.conf"
+    run ssh_context_independent_config "$TEST_TMP/main" "$TEST_TMP/dropins"
+    [ "$status" -eq 0 ]
+    local rule
+    for rule in 'Match Address 192.0.2.0/24' 'mAtCh Host example.com' \
+        'Match LocalAddress 192.0.2.20' 'Match LocalPort 2222' \
+        'Match User root' 'Match all' \
+        'Include /custom/*.conf' "Include $TEST_TMP/dropins/*.conf"; do
+        printf '%s\n' "$rule" > "$TEST_TMP/dropins/test.conf"
+        run ssh_context_independent_config "$TEST_TMP/main" "$TEST_TMP/dropins"
+        [ "$status" -ne 0 ]
+    done
+    : > "$TEST_TMP/dropins/test.conf"
+    printf 'Include /custom/*.conf\n' > "$TEST_TMP/main"
+    run ssh_context_independent_config "$TEST_TMP/main" "$TEST_TMP/dropins"
+    [ "$status" -ne 0 ]
+}
+
+@test "console Include lexer never normalizes altered quoted or escaped paths" {
+    mkdir "$TEST_TMP/dropins"
+    local path="$TEST_TMP/dropins/*.conf" rule
+    for rule in "Include $path#saved" "Include \"$path #suffix\"" \
+        "Include \"$path\"" "Include '$path'" "Include $path=saved" \
+        "Include $path=" "Include \"$path'\"" \
+        "Include $path\\#saved" "Include $path #suffix"$'\n''"Match" Address 192.0.2.10' \
+        '"Include" /custom/*.conf' 'In\clude /custom/*.conf'; do
+        printf '%s\n' "$rule" > "$TEST_TMP/main"
+        run ssh_context_independent_config "$TEST_TMP/main" "$TEST_TMP/dropins"
+        [ "$status" -ne 0 ]
+    done
+    for rule in "Include $path" "Include=$path" "Include = $path #comment" \
+        "iNcLuDe $path # quoted comment \" and = remain comments"; do
+        printf '%s\n' "$rule" > "$TEST_TMP/main"
+        run ssh_context_independent_config "$TEST_TMP/main" "$TEST_TMP/dropins"
+        [ "$status" -eq 0 ]
+    done
+    printf 'AcceptEnv "LANG LC_*"\n' > "$TEST_TMP/main"
+    run ssh_context_independent_config "$TEST_TMP/main" "$TEST_TMP/dropins"
+    [ "$status" -eq 0 ]
 }
 
 @test "required ports ignore inactive socket" {
@@ -478,6 +547,23 @@ make_key() {
     [ "$status" -ne 0 ]
 }
 
+@test "root key path must precede all unvalidated AuthorizedKeysFile paths" {
+    mock_root_policy_contexts
+    local path
+    for path in '.ssh/authorized_keys' '/root/.ssh/authorized_keys' '%h/.ssh/authorized_keys'; do
+        POLICY=$'pubkeyauthentication yes\npermitrootlogin prohibit-password\nauthorizedkeysfile '"$path"$'\nusepam yes\nauthenticationmethods any\nforcecommand none'
+        run ssh_check_root_policy 192.0.2.10 192.0.2.20 22
+        [ "$status" -eq 0 ]
+        POLICY="${POLICY/authorizedkeysfile $path/authorizedkeysfile .ssh/earlier $path}"
+        run ssh_check_root_policy 192.0.2.10 192.0.2.20 22
+        [ "$status" -ne 0 ]
+        [[ "$output" == *"authorized_keys path first"* ]]
+        POLICY="${POLICY/authorizedkeysfile .ssh\/earlier $path/authorizedkeysfile $path .ssh/later}"
+        run ssh_check_root_policy 192.0.2.10 192.0.2.20 22
+        [ "$status" -eq 0 ]
+    done
+}
+
 mock_root_policy_contexts() {
     ssh_validate_root_keys() { return 0; }
     ssh_check_root_account() { return 0; }
@@ -598,6 +684,8 @@ mock_root_policy_contexts() {
 
 @test "root access uses family loopbacks without a matching connection address" {
     mock_root_policy_contexts
+    unset SSH_CONNECTION
+    ssh_context_independent_config() { return 0; }
     CONFIG=$'port 22\nlistenaddress [::]:2222\nlistenaddress 0.0.0.0:3333\nlistenaddress *:4444'
     run ssh_check_root_access
     [ "$status" -eq 0 ]

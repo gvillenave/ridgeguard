@@ -64,6 +64,8 @@ Internet
 - Public key authentication enforced
 - Candidate keys checked against effective algorithm, RSA-size, and revocation policy
 - Duplicate identities, binary key data, forced commands, and ambiguous expiry or hostname context cannot produce an administrative-access claim
+- The validated root key file must be first in the authorization search order
+- Conditional SSH policy requires the original client context through sudo
 - Configuration validated with `sshd -t` before applying; auto-rollback on failure
 - Backups created before modification
 

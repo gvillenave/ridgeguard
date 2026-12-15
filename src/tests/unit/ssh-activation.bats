@@ -12,6 +12,7 @@ setup() {
     SOCKET_MODE=1
     SERVICE_ACTIVE=1 SOCKET_ACTIVE=1 SERVICE_ENABLED=disabled SOCKET_ENABLED=enabled
     LISTENS='[::]:22 (Stream)'
+    V6ONLY=1 SOCKET_DROPINS="" SERVICE_DROPINS=""
     CONFIG=$'Port 2222\nPermitRootLogin prohibit-password\nMatch LocalPort 22\n    PasswordAuthentication no'
     printf '%s\n' "$CONFIG" > "$TEST_TMP/etc/ssh/sshd_config"
     systemctl() {
@@ -28,6 +29,9 @@ setup() {
                     *Listen*) printf '%s\n' "$LISTENS" ;;
                     *MainPID*) echo 123 ;;
                     *ControlGroup*) echo /system.slice/ssh.socket ;;
+                    *DropInPaths*)
+                        if [[ "$2" == ssh.socket ]]; then echo "$SOCKET_DROPINS"
+                        else echo "$SERVICE_DROPINS"; fi ;;
                     *ExecStart*) echo '{ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; ignore_errors=no ; }' ;;
                 esac ;;
         esac
@@ -38,7 +42,7 @@ setup() {
     sshd() { return 0; }
     ss() {
         if [[ "$SOCKET_ACTIVE" == 1 ]]; then
-            echo 'LISTEN 0 128 [::]:22 [::]:* users:(("systemd",pid=1,fd=3)) cgroup:/system.slice/ssh.socket'
+            echo "LISTEN 0 128 [::]:22 [::]:* users:((\"systemd\",pid=1,fd=3)) cgroup:/system.slice/ssh.socket v6only:$V6ONLY"
         else
             echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=123,fd=3))'
         fi
@@ -149,4 +153,87 @@ teardown() {
     ssh_activation_recover
     grep -qx 'enable --runtime ssh.socket' "$TEST_TMP/actions"
     ! grep -qx 'enable ssh.socket' "$TEST_TMP/actions"
+}
+
+@test "late socket and service drop-ins fail before stop or recovery file creation" {
+    for kind in socket service; do
+        SOCKET_DROPINS="" SERVICE_DROPINS=""
+        if [[ "$kind" == socket ]]; then
+            SOCKET_DROPINS=/etc/systemd/system/ssh.socket.d/zzzzz-local.conf
+        else
+            SERVICE_DROPINS=/etc/systemd/system/ssh.service.d/zzzzz-local.conf
+        fi
+        run ssh_activation_prepare
+        [ "$status" -ne 0 ]
+        [[ "$output" == *'can be superseded'* ]]
+        ! grep -q '^stop ' "$TEST_TMP/actions"
+        [ ! -e "$TEST_TMP/etc/ssh/ridgeguard-activation-recovery" ]
+    done
+}
+
+@test "ordinary and earlier managed drop-ins permit recovery" {
+    SOCKET_DROPINS='/run/systemd/generator/ssh.socket.d/addresses.conf /etc/systemd/system/ssh.socket.d/override.conf'
+    SERVICE_DROPINS=/etc/systemd/system/ssh.service.d/90-ridgeguard.conf
+    ssh_activation_prepare
+    ssh_activation_recover
+}
+
+@test "pending drop-ins are reloaded before precedence proof" {
+    eval "$(declare -f systemctl | sed '1s/systemctl/original_systemctl/')"
+    systemctl() {
+        if [[ "$1" == daemon-reload ]]; then
+            SOCKET_DROPINS=/etc/systemd/system/ssh.socket.d/zzzzz-local.conf
+        fi
+        original_systemctl "$@"
+    }
+    run ssh_activation_prepare
+    [ "$status" -ne 0 ]
+    [[ "$output" == *'can be superseded'* ]]
+    ! grep -q '^stop ' "$TEST_TMP/actions"
+}
+
+@test "dual-stack socket recovery retains IPv4 at a service-only boot" {
+    V6ONLY=0 SERVICE_ENABLED=enabled SOCKET_ENABLED=disabled
+    ssh_activation_prepare
+    [ "$SSH_OLD_ENDPOINTS" = '[::]:22' ]
+    grep -qx 'ListenAddress \[::\]:22' "$SSH_RECOVERY_DIR/sshd_config"
+    grep -qx 'ListenAddress 0.0.0.0:22' "$SSH_RECOVERY_DIR/sshd_config"
+    grep -qx '127.0.0.1 127.0.0.1 22' "$TEST_TMP/policies"
+    ssh_activation_recover
+    grep -qx 'BindIPv6Only=both' "$SSH_RECOVERY_SOCKET"
+    grep -qx 'enable ssh.service' "$TEST_TMP/actions"
+    grep -qx 'disable ssh.socket' "$TEST_TMP/actions"
+}
+
+@test "IPv6-only socket recovery does not add IPv4" {
+    ssh_activation_prepare
+    ! grep -q 'ListenAddress 0.0.0.0' "$SSH_RECOVERY_DIR/sshd_config"
+    ssh_activation_recover
+    grep -qx 'BindIPv6Only=ipv6-only' "$SSH_RECOVERY_SOCKET"
+}
+
+@test "unknown and mixed IPv6 socket semantics fail before stop" {
+    V6ONLY=unknown
+    run ssh_activation_prepare
+    [ "$status" -ne 0 ]
+    ! grep -q '^stop ' "$TEST_TMP/actions"
+    ss() {
+        echo 'LISTEN 0 128 [::]:22 [::]:* cgroup:/system.slice/ssh.socket v6only:0'
+        echo 'LISTEN 0 128 [::1]:23 [::]:* cgroup:/system.slice/ssh.socket v6only:1'
+    }
+    run ssh_activation_prepare
+    [ "$status" -ne 0 ]
+    ! grep -q '^stop ' "$TEST_TMP/actions"
+}
+
+@test "existing managed unit overrides remain untouched" {
+    for kind in socket service; do
+        mkdir -p "$TEST_TMP/etc/systemd/system/ssh.$kind.d"
+        path="$TEST_TMP/etc/systemd/system/ssh.$kind.d/zzzz-ridgeguard-recovery.conf"
+        echo preserved > "$path"
+        run ssh_activation_prepare
+        [ "$status" -ne 0 ]
+        [ "$(cat "$path")" = preserved ]
+        rm "$path"
+    done
 }

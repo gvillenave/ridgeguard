@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Run only in the disposable SSH regression container.
+# Remote shell commands must expand variables in the SSH session, not here.
+# shellcheck disable=SC2016
 set -euo pipefail
 export TZ=UTC
 export SSH_CONNECTION='127.0.0.1 50000 127.0.0.1 2222'
@@ -69,7 +71,7 @@ start_sshd() {
 
 login() {
     local key="$1" expected="$2" result=0
-    ssh -F /dev/null -p 2222 -i "$key" \
+    ssh -F /dev/null -b "${3:-127.0.0.1}" -p 2222 -i "$key" \
         -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none \
         -o ControlMaster=no -o ControlPath=none \
         -o PreferredAuthentications=publickey \
@@ -122,11 +124,11 @@ accept_rsa_alternative() {
 }
 
 reset_case
-bash /probe/modules/03-ssh-hardening.sh
+env -u SSH_CONNECTION bash /probe/modules/03-ssh-hardening.sh
 start_sshd
 login "$WORK/ed25519" 0
 stop_sshd
-echo "PASS: valid policy control permits fresh root login."
+echo "PASS: unconditional console policy permits hardening and fresh root login."
 
 reset_case
 printf '\nPubkeyAcceptedAlgorithms rsa-sha2-512,rsa-sha2-256\n' >> "$CONFIG"
@@ -183,6 +185,102 @@ start_sshd
 login "$WORK/ed25519" 1
 stop_sshd
 reject_hardening 'Duplicate key with an earlier forced command'
+
+reset_case
+{
+    printf 'command="false" '
+    cat "$WORK/ed25519.pub"
+} > /root/.ssh/earlier
+chmod 600 /root/.ssh/earlier
+sed -i 's|^AuthorizedKeysFile .*|AuthorizedKeysFile .ssh/earlier .ssh/authorized_keys|' "$CONFIG"
+start_sshd
+login "$WORK/ed25519" 1
+stop_sshd
+reject_hardening 'Earlier AuthorizedKeysFile forces a command for the same key'
+sed -i 's|^AuthorizedKeysFile .*|AuthorizedKeysFile .ssh/authorized_keys .ssh/earlier|' "$CONFIG"
+bash /probe/modules/03-ssh-hardening.sh
+start_sshd
+login "$WORK/ed25519" 0
+stop_sshd
+echo "PASS: the validated first AuthorizedKeysFile retains general access."
+
+reset_case
+useradd -m sudo-probe
+mkdir -p /home/sudo-probe/.ssh
+cp "$WORK/ed25519.pub" /home/sudo-probe/.ssh/authorized_keys
+chown -R sudo-probe:sudo-probe /home/sudo-probe/.ssh
+chmod 700 /home/sudo-probe/.ssh
+chmod 600 /home/sudo-probe/.ssh/authorized_keys
+printf 'sudo-probe ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/probe
+chmod 440 /etc/sudoers.d/probe
+printf '\nMatch Address 127.0.0.2 User root\n    AuthorizedKeysFile none\n' >> "$CONFIG"
+start_sshd
+login "$WORK/ed25519" 255 127.0.0.2
+cp "$CONFIG" "$WORK/sudo-main.expected"
+cp "$DROPIN" "$WORK/sudo-dropin.expected"
+cp "$KEYS" "$WORK/sudo-keys.expected"
+cp /etc/shadow "$WORK/sudo-shadow.expected"
+sudo_client() {
+    ssh -F /dev/null -b 127.0.0.2 -p 2222 -i "$WORK/ed25519" \
+        -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR sudo-probe@127.0.0.1 "$@"
+}
+# Prove that ordinary sudo removes the real session context.
+sudo_client 'test -n "$SSH_CONNECTION" && sudo -n sh -c '"'"'test -z "${SSH_CONNECTION:-}"'"'"
+for command in \
+    'sudo -n bash /probe/setup.sh --from 3 --no-docker --no-dokploy --no-lazydocker' \
+    'sudo -n env SSH_CONNECTION="$SSH_CONNECTION" bash /probe/setup.sh --from 3 --no-docker --no-dokploy --no-lazydocker'; do
+    result=0
+    sudo_client "$command" > "$WORK/sudo-guard.log" 2>&1 || result=$?
+    [[ "$result" == 1 ]]
+    cmp "$WORK/sudo-main.expected" "$CONFIG"
+    cmp "$WORK/sudo-dropin.expected" "$DROPIN"
+    cmp "$WORK/sudo-keys.expected" "$KEYS"
+    cmp "$WORK/sudo-shadow.expected" /etc/shadow
+    if [[ "$command" == *'env SSH_CONNECTION='* ]]; then
+        grep -q 'authorized_keys path first' "$WORK/sudo-guard.log"
+    else
+        grep -q 'Cannot prove SSH policy without client context' "$WORK/sudo-guard.log"
+        if grep -q 'Backed up' "$WORK/sudo-guard.log"; then
+            echo "FAIL: missing sudo context reached a configuration write" >&2
+            exit 1
+        fi
+    fi
+done
+sudo_client 'sudo -n env SSH_CONNECTION="$SSH_CONNECTION" bash /probe/setup.sh --from 99 --no-docker --no-dokploy --no-lazydocker'
+stop_sshd
+echo "PASS: real sudo cannot bypass Match Address; explicit context reaches setup."
+
+for suffix in '#saved' ' #suffix' '=saved' '=' "'"; do
+    reset_case
+    included="/etc/ssh/sshd_config.d/conditional.conf$suffix"
+    printf 'Match Address 127.0.0.2\n    ForceCommand /bin/false\n' > "$included"
+    if [[ "$suffix" == ' '* || "$suffix" == "'" ]]; then
+        printf '\nInclude "/etc/ssh/sshd_config.d/*.conf%s"\n' "$suffix" >> "$CONFIG"
+    else
+        printf '\nInclude /etc/ssh/sshd_config.d/*.conf%s\n' "$suffix" >> "$CONFIG"
+    fi
+    include_policy="$(/usr/sbin/sshd -T -C 'user=root,host=127.0.0.2,addr=127.0.0.2,laddr=127.0.0.1,lport=2222')"
+    grep -qx 'forcecommand /bin/false' <<< "$include_policy"
+    start_sshd
+    login "$WORK/ed25519" 0
+    login "$WORK/ed25519" 1 127.0.0.2
+    stop_sshd
+    (unset SSH_CONNECTION; reject_hardening "Uncertain Include suffix $suffix without context")
+    grep -q 'Cannot prove SSH policy without client context' "$WORK/guard.log"
+    result=0
+    env -u SSH_CONNECTION bash /probe/setup.sh --from 3 \
+        --no-docker --no-dokploy --no-lazydocker > "$WORK/guard.log" 2>&1 || result=$?
+    [[ "$result" == 1 ]]
+    grep -q 'Cannot prove SSH policy without client context' "$WORK/guard.log"
+    cmp "$WORK/config.expected" "$CONFIG"
+    cmp "$WORK/dropin.expected" "$DROPIN"
+    cmp "$WORK/keys.expected" "$KEYS"
+    cmp "$WORK/shadow.expected" /etc/shadow
+    rm "$included"
+done
+echo "PASS: sshd loads altered Include paths, but missing-context setup refuses them."
 
 reset_case
 sed -i 's/^UseDNS no$/UseDNS yes/' "$CONFIG"
