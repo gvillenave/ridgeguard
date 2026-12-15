@@ -61,7 +61,7 @@ ssh_context_independent_config() {
         files+=("$file")
     done
     for file in "${files[@]}"; do
-        awk -v main="$main" -v file="$file" -v include="$directory/*.conf" '
+        awk -v main="$main" -v file="$file" -v standard_include="$directory/*.conf" '
             {
                 line = $0
                 sub(/^[[:space:]]+/, "", line)
@@ -81,7 +81,7 @@ ssh_context_independent_config() {
                 if (directive == "include") {
                     if (file != main) exit 1
                     split(rest, fields, /[[:space:]]+/)
-                    if (fields[1] != include) exit 1
+                    if (fields[1] != standard_include) exit 1
                     rest = substr(rest, length(fields[1]) + 1)
                     sub(/^[[:space:]]+/, "", rest)
                     # A comment needs whitespace before its #. Embedded #
