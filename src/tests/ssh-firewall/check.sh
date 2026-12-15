@@ -16,7 +16,13 @@ chmod 600 /root/.ssh/authorized_keys
 printf 'Port 2222\nInclude /etc/ssh/sshd_config.d/*.conf\n' > /etc/ssh/sshd_config
 bash modules/03-ssh-hardening.sh
 
+ufw show added | grep -qx '(None)'
+bash modules/04-ufw-setup.sh
+echo "PASS: fresh UFW empty-rules marker permits SSH setup."
 ufw --force disable
+for fixture_port in 22 2222 80 443; do
+    ufw --force delete allow "$fixture_port/tcp"
+done
 ufw deny from 192.0.2.0/24 to any port 2222 proto tcp
 ufw allow 2222/tcp
 for state in inactive active; do

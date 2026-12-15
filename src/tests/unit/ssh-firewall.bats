@@ -12,7 +12,8 @@ setup() {
     export MOCK_PORTS=$'2222\n2200\n2022\n22222'
     export MOCK_PORT_STATUS=0 MOCK_MISSING_COMMAND=0 MOCK_UFW_FAIL_PORT=""
     export MOCK_ROOT_ACCESS_STATUS=0
-    export MOCK_UFW_ADDED="" MOCK_UFW_INSPECT_FAIL=0
+    export MOCK_UFW_ADDED=$'Added user rules (see \'ufw status\' for running firewall):\n(None)'
+    export MOCK_UFW_INSPECT_FAIL=0
     export COOLIFY_PREP=0
     mkdir -p "$TEST_TMP/modules" "$TEST_TMP/lib" "$TEST_TMP/etc/fail2ban"
     : > "$COMMAND_LOG"
@@ -70,6 +71,14 @@ teardown() {
     local expected
     expected=$'resolve\ncheck-root-access\napt_install ufw\nufw show added\nufw allow 2222/tcp\nufw allow 80/tcp\nufw allow 443/tcp\nufw allow 8000/tcp\nufw allow 6001/tcp\nufw allow 6002/tcp\nufw default deny incoming\nufw default allow outgoing\nufw --force enable\nufw status verbose'
     [[ "$(cat "$COMMAND_LOG")" == "$expected" ]]
+}
+
+@test "UFW empty-rules marker cannot hide a later conflicting rule" {
+    MOCK_UFW_ADDED+=$'\nufw deny 2222/tcp'
+    export MOCK_UFW_ADDED
+    run bash "$TEST_TMP/modules/04-ufw-setup.sh"
+    [[ "$status" -ne 0 ]]
+    [[ "$(cat "$COMMAND_LOG")" == $'resolve\ncheck-root-access\nufw show added' ]]
 }
 
 @test "UFW makes no changes when SSH config resolution fails after partial output" {

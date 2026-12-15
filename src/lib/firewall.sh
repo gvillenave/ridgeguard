@@ -22,7 +22,7 @@ ufw_rules_conflict() {
         }
         format == "added" {
             if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^#/ ||
-                $0 ~ /^Added user rules/) next
+                $0 ~ /^Added user rules/ || $0 ~ /^[[:space:]]*\(None\)[[:space:]]*$/) next
             if ($1 != "ufw") { conflict = 1; next }
             if ($2 == "route") next
             action = 0
