@@ -180,6 +180,8 @@ administrative access claim.
 The caller must preserve `SSH_CONNECTION` through sudo for conditional policy.
 Without client context, setup requires a provably unconditional configuration.
 It does not use localhost as evidence for remote conditional policy.
+Context checks, hardening, and recovery share strict Include parsing.
+Uncertain path syntax stops changes even when the client context is present.
 
 A stolen private key authorized for root still grants immediate root access. The impact is critical; the overall risk is high.
 
@@ -211,6 +213,11 @@ The DOCKER-USER iptables chain rules work correctly with rootless Docker. Howeve
 
 The SSH jail permits three failures in ten minutes before a one-hour ban.
 Its port override follows the required SSH ports, including custom ports.
+Before service changes, setup checks the resolved inbound firewall action.
+Later files and explicit action parameters cannot silently reduce port coverage.
+An uncertain action stops setup and restores managed files without a service
+restart. These checks trust packaged action commands, not arbitrary custom
+scripts. Unknown actions or selectors require manual review.
 
 **Missing:** No jails for HTTP/HTTPS brute-force (relevant when web services are deployed).
 

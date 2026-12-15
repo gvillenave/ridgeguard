@@ -49,11 +49,41 @@ ssh_valid_ipv6() {
     fi
 }
 
-# Without a client context, prove that no conditional policy can apply.
-# Refuse all Match blocks and Include scopes outside the standard drop-ins.
-ssh_context_independent_config() {
-    local main="${1:-/etc/ssh/sshd_config}" directory="${2:-/etc/ssh/sshd_config.d}" file
-    local -a files=("$main")
+# Parse a plain directive and simple absolute Include paths without text repair.
+# Comments start at a separate token. Refuse uncertain path syntax, never strip it.
+# Results belong to the caller: SSH_CONFIG_KEYWORD and SSH_CONFIG_INCLUDES.
+ssh_parse_config_line() {
+    local line="$1" rest token
+    SSH_CONFIG_KEYWORD=""
+    SSH_CONFIG_INCLUDES=()
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -n "$line" && "$line" != \#* ]] || return 0
+    [[ "$line" =~ ^([a-zA-Z][a-zA-Z0-9]*)(.*)$ ]] || return 1
+    SSH_CONFIG_KEYWORD="${BASH_REMATCH[1],,}"
+    rest="${BASH_REMATCH[2]}"
+    [[ -z "$rest" || "$rest" == [[:space:]=]* ]] || return 1
+    rest="${rest#"${rest%%[![:space:]]*}"}"
+    if [[ "$rest" == =* ]]; then
+        rest="${rest:1}"
+        rest="${rest#"${rest%%[![:space:]]*}"}"
+    fi
+    [[ "$SSH_CONFIG_KEYWORD" == include ]] || return 0
+    while [[ -n "$rest" ]]; do
+        token="${rest%%[[:space:]]*}"
+        [[ "$token" != \#* ]] || break
+        [[ "$token" == /* && "$token" != *[\"\'\\\#=]* ]] || return 1
+        SSH_CONFIG_INCLUDES+=("$token")
+        rest="${rest:${#token}}"
+        rest="${rest#"${rest%%[![:space:]]*}"}"
+    done
+    (( ${#SSH_CONFIG_INCLUDES[@]} > 0 ))
+}
+
+# Check Include scope before any write, even with a valid client context.
+ssh_standard_include_config() {
+    local main="${1:-/etc/ssh/sshd_config}" directory="${2:-/etc/ssh/sshd_config.d}"
+    local file line SSH_CONFIG_KEYWORD
+    local -a files=("$main") SSH_CONFIG_INCLUDES
     [[ -f "$main" && -r "$main" ]] || return 1
     for file in "$directory"/*.conf; do
         [[ -e "$file" || -L "$file" ]] || continue
@@ -61,36 +91,25 @@ ssh_context_independent_config() {
         files+=("$file")
     done
     for file in "${files[@]}"; do
-        awk -v main="$main" -v file="$file" -v standard_include="$directory/*.conf" '
-            {
-                line = $0
-                sub(/^[[:space:]]+/, "", line)
-                if (line == "" || line ~ /^#/) next
-                # Read only a plain keyword. Do not normalize quoted or
-                # escaped text into a different directive or Include path.
-                if (!match(line, /^[a-zA-Z][a-zA-Z0-9]*/)) exit 1
-                directive = tolower(substr(line, 1, RLENGTH))
-                rest = substr(line, RLENGTH + 1)
-                if (rest != "" && rest !~ /^[[:space:]=]/) exit 1
-                sub(/^[[:space:]]+/, "", rest)
-                if (rest ~ /^=/) {
-                    rest = substr(rest, 2)
-                    sub(/^[[:space:]]+/, "", rest)
-                }
-                if (directive == "match") exit 1
-                if (directive == "include") {
-                    if (file != main) exit 1
-                    split(rest, fields, /[[:space:]]+/)
-                    if (fields[1] != standard_include) exit 1
-                    rest = substr(rest, length(fields[1]) + 1)
-                    sub(/^[[:space:]]+/, "", rest)
-                    # A comment needs whitespace before its #. Embedded #
-                    # characters belong to the path and must remain intact.
-                    if (rest != "" && rest !~ /^#/) exit 1
-                }
-            }
-        ' "$file" || return 1
+        # This loop only reads configuration; the parser sets shell variables.
+        # shellcheck disable=SC2094
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            ssh_parse_config_line "$line" || return 1
+            if [[ "$SSH_CONFIG_KEYWORD" == include ]]; then
+                [[ "$file" == "$main" && ${#SSH_CONFIG_INCLUDES[@]} == 1 &&
+                   "${SSH_CONFIG_INCLUDES[0]}" == "$directory/*.conf" ]] || return 1
+            fi
+            if [[ "${3:-}" == --no-match && "$SSH_CONFIG_KEYWORD" == match ]]; then
+                return 1
+            fi
+        done < "$file"
     done
+}
+
+# Without a client context, prove that no conditional policy can apply.
+# Refuse all Match blocks and Include scopes outside the standard drop-ins.
+ssh_context_independent_config() {
+    ssh_standard_include_config "${1:-/etc/ssh/sshd_config}" "${2:-/etc/ssh/sshd_config.d}" --no-match
 }
 
 # Preserve this value explicitly through sudo when Match rules exist.

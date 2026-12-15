@@ -19,27 +19,11 @@ for dropin in /etc/ssh/sshd_config.d/*.conf; do
 done
 
 # Refuse include paths that this module cannot safely reconcile.
-for file in "${FILES[@]}"; do
-    if ! awk -v main="$SSHD_CONFIG" -v file="$file" '
-        {
-            line = $0
-            sub(/#.*/, "", line)
-            gsub(/=/, " ", line)
-            gsub(/["\047]/, "", line)
-            sub(/^[[:space:]]+/, "", line)
-            sub(/[[:space:]]+$/, "", line)
-            count = split(line, fields, /[[:space:]]+/)
-            if (tolower(fields[1]) == "include" &&
-                (file != main || count != 2 || fields[2] != "/etc/ssh/sshd_config.d/*.conf")) {
-                exit 1
-            }
-        }
-    ' "$file"; then
-        error "Unsupported SSH Include in $file; no configuration changed"
-        error "Use only Include /etc/ssh/sshd_config.d/*.conf in $SSHD_CONFIG"
-        exit 1
-    fi
-done
+if ! ssh_standard_include_config; then
+    error "Unsupported SSH Include or directive syntax; no configuration changed"
+    error "Use only unquoted Include /etc/ssh/sshd_config.d/*.conf in $SSHD_CONFIG"
+    exit 1
+fi
 
 WORK_DIR="$(mktemp -d)"
 WRITES_STARTED=0

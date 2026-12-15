@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../lib/common.sh"
 source "$SCRIPT_DIR/../lib/ssh.sh"
+source "$SCRIPT_DIR/../lib/fail2ban.sh"
 
 require_root
 
@@ -23,6 +24,43 @@ if ! command_exists fail2ban-client; then
     apt_install fail2ban
 fi
 
+WORK_DIR="$(mktemp -d)"
+FILES=("$JAIL_LOCAL" "$SSH_JAIL")
+EXISTED=()
+WRITES_STARTED=0
+COMMITTED=0
+cleanup() {
+    local status=$? index
+    trap - EXIT
+    if [[ "$WRITES_STARTED" == 1 && "$COMMITTED" == 0 ]]; then
+        for index in "${!FILES[@]}"; do
+            if [[ "${EXISTED[$index]}" == 1 ]]; then
+                cp -p "$WORK_DIR/$index" "${FILES[$index]}" || status=1
+            else
+                rm -f "${FILES[$index]}" || status=1
+            fi
+        done
+    fi
+    for index in "${!FILES[@]}"; do rm -f "$WORK_DIR/$index"; done
+    rm -f "$WORK_DIR/effective-config"
+    rmdir "$WORK_DIR" || status=1
+    exit "$status"
+}
+trap cleanup EXIT
+for index in "${!FILES[@]}"; do
+    file="${FILES[$index]}"
+    EXISTED+=("0")
+    if [[ -e "$file" || -L "$file" ]]; then
+        [[ -f "$file" && ! -L "$file" ]] || {
+            error "Unsafe fail2ban configuration path; no configuration changed"
+            exit 1
+        }
+        cp -p "$file" "$WORK_DIR/$index"
+        EXISTED[index]=1
+    fi
+done
+
+WRITES_STARTED=1
 # Create jail.local (never edit jail.conf — it gets overwritten on update)
 if [[ -f "$JAIL_LOCAL" ]] && grep -q '\[sshd\]' "$JAIL_LOCAL" 2>/dev/null; then
     info "Keeping existing fail2ban jail.local settings"
@@ -55,8 +93,17 @@ cat > "$SSH_JAIL" << EOF
 port = $SSH_PORT_LIST
 EOF
 
+# Later .local files and explicit action parameters can override this file.
+# Validate the complete resolved configuration before any service change.
+if ! fail2ban-client -d > "$WORK_DIR/effective-config" ||
+   ! fail2ban_check_ssh_ports "$SSH_PORT_LIST" "$WORK_DIR/effective-config"; then
+    error "Cannot prove fail2ban TCP coverage for every SSH port; configuration restored and service unchanged"
+    exit 1
+fi
+
 info "Enabling and starting fail2ban..."
 systemctl enable fail2ban
 systemctl restart fail2ban
+COMMITTED=1
 
 success "fail2ban enabled with SSH protection"

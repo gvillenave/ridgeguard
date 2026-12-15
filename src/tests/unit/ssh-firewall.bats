@@ -15,10 +15,13 @@ setup() {
     export MOCK_UFW_ADDED=$'Added user rules (see \'ufw status\' for running firewall):\n(None)'
     export MOCK_UFW_INSPECT_FAIL=0
     export COOLIFY_PREP=0
+    export MOCK_F2B_PORTS="" MOCK_F2B_STATUS=0 MOCK_RESTART_STATUS=0
     mkdir -p "$TEST_TMP/modules" "$TEST_TMP/lib" "$TEST_TMP/etc/fail2ban"
     : > "$COMMAND_LOG"
     cp "$project_dir/modules/04-ufw-setup.sh" "$TEST_TMP/modules/"
     cp "$project_dir/lib/firewall.sh" "$TEST_TMP/lib/"
+    cp "$project_dir/lib/fail2ban.sh" "$TEST_TMP/lib/"
+    cp "$project_dir/tests/unit/helpers/fail2ban-dump.py" "$TEST_TMP/lib/"
     sed "s|/etc/fail2ban|$TEST_TMP/etc/fail2ban|g" \
         "$project_dir/modules/06-fail2ban.sh" > "$TEST_TMP/modules/06-fail2ban.sh"
     cat > "$TEST_TMP/lib/common.sh" << 'EOF'
@@ -36,7 +39,16 @@ ufw() {
     fi
     [[ -z "$MOCK_UFW_FAIL_PORT" || "$*" != "allow $MOCK_UFW_FAIL_PORT/tcp" ]]
 }
-systemctl() { echo "systemctl $*" >> "$COMMAND_LOG"; }
+systemctl() {
+    echo "systemctl $*" >> "$COMMAND_LOG"
+    [[ "$1" != restart ]] || return "$MOCK_RESTART_STATUS"
+}
+fail2ban-client() {
+    echo "fail2ban-client $*" >> "$COMMAND_LOG"
+    local ports="${MOCK_F2B_PORTS:-${MOCK_PORTS//$'\n'/,}}"
+    python3 "$TEST_TMP/lib/fail2ban-dump.py" "$ports"
+    return "$MOCK_F2B_STATUS"
+}
 EOF
     cat > "$TEST_TMP/lib/ssh.sh" << 'EOF'
 ssh_required_ports() {
@@ -175,7 +187,7 @@ teardown() {
     [[ "$(cat "$TEST_TMP/etc/fail2ban/jail.d/99-ridgeguard-ssh.local")" == $'[sshd]\nport = 2222,2200,2022,22222' ]]
     grep -q '^enabled = true$' "$TEST_TMP/etc/fail2ban/jail.local"
     grep -q '^filter = sshd\[mode=aggressive\]$' "$TEST_TMP/etc/fail2ban/jail.local"
-    [[ "$(cat "$COMMAND_LOG")" == $'resolve\nsystemctl enable fail2ban\nsystemctl restart fail2ban' ]]
+    [[ "$(cat "$COMMAND_LOG")" == $'resolve\nfail2ban-client -d\nsystemctl enable fail2ban\nsystemctl restart fail2ban' ]]
 }
 
 @test "fail2ban overrides an existing SSH jail port and preserves all other settings" {
@@ -218,4 +230,44 @@ EOF
     [[ ! -e "$TEST_TMP/etc/fail2ban/jail.local" ]]
     [[ ! -e "$TEST_TMP/etc/fail2ban/jail.d" ]]
     [[ "$(cat "$COMMAND_LOG")" == resolve ]]
+}
+
+@test "fail2ban refuses a resolved late override and preserves existing policy and managed files" {
+    mkdir -p "$TEST_TMP/etc/fail2ban/jail.d"
+    printf '[sshd]\nport = 22\n' > "$TEST_TMP/etc/fail2ban/jail.d/sshd.local"
+    printf '[sshd]\nport = 2022\nmaxretry = 7\n' > "$TEST_TMP/etc/fail2ban/jail.local"
+    printf '[sshd]\nport = 2022\n' > "$TEST_TMP/etc/fail2ban/jail.d/99-ridgeguard-ssh.local"
+    cp "$TEST_TMP/etc/fail2ban/jail.local" "$TEST_TMP/original"
+    cp "$TEST_TMP/etc/fail2ban/jail.d/99-ridgeguard-ssh.local" "$TEST_TMP/managed"
+    export MOCK_F2B_PORTS=22 MOCK_PORTS=2222
+    run bash "$TEST_TMP/modules/06-fail2ban.sh"
+    [[ "$status" -ne 0 ]]
+    [[ "$output" == *"configuration restored and service unchanged"* ]]
+    cmp "$TEST_TMP/original" "$TEST_TMP/etc/fail2ban/jail.local"
+    cmp "$TEST_TMP/managed" "$TEST_TMP/etc/fail2ban/jail.d/99-ridgeguard-ssh.local"
+    grep -qx 'port = 22' "$TEST_TMP/etc/fail2ban/jail.d/sshd.local"
+    ! grep -q '^systemctl ' "$COMMAND_LOG"
+}
+
+@test "fail2ban removes only its new configuration on dump or port validation failure" {
+    for mode in dump ports; do
+        if [[ "$mode" == dump ]]; then
+            export MOCK_F2B_STATUS=1 MOCK_F2B_PORTS=""
+        else
+            export MOCK_F2B_STATUS=0 MOCK_F2B_PORTS=22
+        fi
+        run bash "$TEST_TMP/modules/06-fail2ban.sh"
+        [[ "$status" -ne 0 ]]
+        [[ ! -e "$TEST_TMP/etc/fail2ban/jail.local" ]]
+        [[ ! -e "$TEST_TMP/etc/fail2ban/jail.d/99-ridgeguard-ssh.local" ]]
+        ! grep -q '^systemctl ' "$COMMAND_LOG"
+    done
+}
+
+@test "fail2ban restores configuration if restart fails" {
+    export MOCK_RESTART_STATUS=1
+    run bash "$TEST_TMP/modules/06-fail2ban.sh"
+    [[ "$status" -ne 0 ]]
+    [[ ! -e "$TEST_TMP/etc/fail2ban/jail.local" ]]
+    [[ ! -e "$TEST_TMP/etc/fail2ban/jail.d/99-ridgeguard-ssh.local" ]]
 }

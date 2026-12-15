@@ -178,6 +178,34 @@ teardown() {
     [ ! -e "$TEST_TMP/sshd-called" ]
 }
 
+@test "shared Include parser refuses path repairs but accepts separate comments" {
+    local value
+    for value in '/etc/ssh/*.conf#saved' '"/etc/ssh/*.conf #saved"' \
+        '/etc/ssh/*.conf=' "/etc/ssh/*.conf'" '/etc/ssh/\*.conf' \
+        '"/etc/ssh/*.conf"' '/etc/ssh/*.conf=saved'; do
+        run ssh_parse_config_line "Include $value"
+        [ "$status" -ne 0 ]
+    done
+    ssh_parse_config_line 'Include = /etc/ssh/*.conf /opt/ssh/*.conf # literal " ='
+    [ "$SSH_CONFIG_KEYWORD" = include ]
+    [ "${#SSH_CONFIG_INCLUDES[@]}" -eq 2 ]
+    [ "${SSH_CONFIG_INCLUDES[0]}" = '/etc/ssh/*.conf' ]
+    [ "${SSH_CONFIG_INCLUDES[1]}" = '/opt/ssh/*.conf' ]
+}
+
+@test "standard Include scope stays strict with valid client context" {
+    local suffix main="$TEST_TMP/main" directory="$TEST_TMP/dropins"
+    mkdir "$directory"
+    printf 'Match Address 127.0.0.2\n    PasswordAuthentication yes\n' > "$directory/policy.conf"
+    printf 'Include = %s/*.conf # comment\n' "$directory" > "$main"
+    ssh_standard_include_config "$main" "$directory"
+    for suffix in '#saved' '=saved' '=' "'"; do
+        printf 'Include %s/*.conf%s\n' "$directory" "$suffix" > "$main"
+        run ssh_standard_include_config "$main" "$directory"
+        [ "$status" -ne 0 ]
+    done
+}
+
 @test "console policy accepts only standard includes without any Match blocks" {
     mkdir "$TEST_TMP/dropins"
     printf 'Include %s/*.conf\nPasswordAuthentication yes\n' "$TEST_TMP/dropins" > "$TEST_TMP/main"

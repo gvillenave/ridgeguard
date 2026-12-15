@@ -125,6 +125,37 @@ teardown() {
     ! grep -q '^stop ' "$TEST_TMP/actions"
 }
 
+@test "uncertain Include paths fail before any unit action or recovery write" {
+    export SSH_CONNECTION='127.0.0.1 50000 127.0.0.1 22'
+    local suffix included
+    for suffix in '#saved' ' #suffix' '=saved' '=' "'" '\saved'; do
+        included="$TEST_TMP/etc/ssh/policy.conf$suffix"
+        printf 'Match Address 127.0.0.2\n    DenyUsers root\n' > "$included"
+        printf 'Include "%s"\n' "$included" > "$TEST_TMP/etc/ssh/sshd_config"
+        if [[ "$suffix" == '#saved' ]]; then
+            printf 'Include %s\n' "$included" > "$TEST_TMP/etc/ssh/sshd_config"
+        fi
+        cp "$TEST_TMP/etc/ssh/sshd_config" "$TEST_TMP/expected"
+        run ssh_activation_prepare
+        [ "$status" -ne 0 ]
+        [[ "$output" == *'SSH was not stopped'* ]]
+        [ ! -e "$TEST_TMP/actions" ]
+        [ ! -e "$TEST_TMP/etc/ssh/ridgeguard-activation-recovery" ]
+        cmp "$TEST_TMP/expected" "$TEST_TMP/etc/ssh/sshd_config"
+        grep -qx '    DenyUsers root' "$included"
+    done
+}
+
+@test "Include comments and keyword equals keep ordinary absolute glob policy" {
+    printf 'AllowUsers root\n' > "$TEST_TMP/etc/ssh/policy.conf"
+    printf 'Include = %s/etc/ssh/*.conf # comment with quotes " and =\n' "$TEST_TMP" \
+        > "$TEST_TMP/main"
+    # Keep the main file outside the glob to prevent recursion.
+    run ssh_activation_copy_config "$TEST_TMP/main"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'AllowUsers root'* ]]
+}
+
 @test "effective recovery policy must equal the original policy on old endpoints" {
     sshd() {
         if [[ "$1" == -T && "$*" == *' -f '* ]]; then

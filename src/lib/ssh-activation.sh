@@ -106,24 +106,20 @@ ssh_activation_check_policy() {
 # Expand only simple, absolute Includes before Match. Keep all policy lines.
 # Refuse ambiguous Include syntax rather than alter Match scope or restrictions.
 ssh_activation_copy_config() {
-    local file="$1" depth="${2:-0}" line keyword rest included pattern matched=0
-    local -a patterns
+    local file="$1" depth="${2:-0}" line included pattern matched=0 SSH_CONFIG_KEYWORD
+    local -a SSH_CONFIG_INCLUDES
     (( depth < 16 )) && [[ -f "$file" && ! -L "$file" ]] || return 1
     while IFS= read -r line || [[ -n "$line" ]]; do
-        read -r keyword rest <<< "$line"
-        keyword="$(printf '%s' "$keyword" | tr '[:upper:]' '[:lower:]')"
-        if [[ "$keyword" != \#* && "$keyword" == *=* ]]; then return 1; fi
-        case "$keyword" in
+        ssh_parse_config_line "$line" || return 1
+        case "$SSH_CONFIG_KEYWORD" in
             match)
                 # Included Match blocks can have file-local scope.
                 (( depth == 0 )) || return 1
                 matched=1
                 printf '%s\n' "$line" ;;
             include)
-                [[ "$matched" == 0 && "$rest" != *[\"\'\\]* ]] || return 1
-                read -r -a patterns <<< "${rest%%#*}"
-                for pattern in "${patterns[@]}"; do
-                    [[ "$pattern" == /* && "$pattern" != *[[:space:]]* ]] || return 1
+                [[ "$matched" == 0 ]] || return 1
+                for pattern in "${SSH_CONFIG_INCLUDES[@]}"; do
                     # Do not evaluate configuration as shell text.
                     while IFS= read -r included; do
                         ssh_activation_copy_config "$included" "$((depth + 1))" || return 1
@@ -139,6 +135,10 @@ ssh_activation_copy_config() {
 ssh_activation_prepare() {
     local unit state endpoint exec_start environment_files environment socket_state=0
     local snapshot v6only bind_mode=""
+    ssh_activation_copy_config /etc/ssh/sshd_config >/dev/null || {
+        error "Cannot parse a policy-preserving SSH recovery; SSH was not stopped"
+        return 1
+    }
     SSH_RECOVERY_DIR=/etc/ssh/ridgeguard-activation-recovery
     SSH_RECOVERY_SOCKET=/etc/systemd/system/ssh.socket.d/zzzz-ridgeguard-recovery.conf
     SSH_RECOVERY_SERVICE="/etc/systemd/system/$SSH_SERVICE.d/zzzz-ridgeguard-recovery.conf"

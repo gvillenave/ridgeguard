@@ -128,6 +128,9 @@ sudo env SSH_CONNECTION="$SSH_CONNECTION" bash modules/04-ufw-setup.sh
 Setup applies this policy to the main configuration and standard
 `/etc/ssh/sshd_config.d/*.conf` drop-ins, including `Match` overrides.
 It refuses custom or nested `Include` paths before it changes any file.
+Hardening and recovery refuse quoted or escaped Include paths and paths with
+embedded `#`, `=`, or apostrophes, even with valid client context.
+An Include comment must start after whitespace, not inside a path.
 It checks the effective root policy and restores all edited files if a write
 or validation fails. Root's password entry stays unchanged.
 
@@ -151,8 +154,8 @@ validates its numeric addresses and ports. It does not derive a remote client
 from localhost. Without this context, setup permits only configurations with
 no `Match` blocks and only the exact, unquoted
 `Include /etc/ssh/sshd_config.d/*.conf` path, without nested Includes.
-Quoted or escaped Include syntax requires client context. Console users must
-review conditional policies before setup.
+Client context does not bypass Include validation. Console users must review
+conditional policies before setup.
 It reports expired accounts and forced password changes without clearing them.
 It handles both SSH socket activation and service startup at boot.
 If replacement activation fails, setup restores the working listener and
@@ -184,6 +187,11 @@ They do not evaluate custom iptables/nftables rules or prove external access.
 **Fail2ban:**
 - SSH jail with 1h ban, 3 max retries in 10m window
 - Uses systemd backend, aggressive filter mode, and matches the `sshd-session` process (OpenSSH 9.8+), so key-only failures are counted
+- Checks resolved inbound firewall action ports before restart. Conflicting
+  later files or action parameters stop setup. Preflight failure restores
+  managed configuration and leaves the running service unchanged.
+- Automatic coverage checks support standard `nftables` and `iptables-multiport`
+  actions. Other actions and custom selectors require manual review.
 
 **Kernel (sysctl):**
 - SYN flood protection enabled

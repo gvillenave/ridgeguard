@@ -255,7 +255,7 @@ echo "PASS: real sudo cannot bypass Match Address; explicit context reaches setu
 for suffix in '#saved' ' #suffix' '=saved' '=' "'"; do
     reset_case
     included="/etc/ssh/sshd_config.d/conditional.conf$suffix"
-    printf 'Match Address 127.0.0.2\n    ForceCommand /bin/false\n' > "$included"
+    printf 'Match Address 127.0.0.2\n    ForceCommand /bin/false\n    PasswordAuthentication yes\n    PermitRootLogin yes\n' > "$included"
     if [[ "$suffix" == ' '* || "$suffix" == "'" ]]; then
         printf '\nInclude "/etc/ssh/sshd_config.d/*.conf%s"\n' "$suffix" >> "$CONFIG"
     else
@@ -263,10 +263,27 @@ for suffix in '#saved' ' #suffix' '=saved' '=' "'"; do
     fi
     include_policy="$(/usr/sbin/sshd -T -C 'user=root,host=127.0.0.2,addr=127.0.0.2,laddr=127.0.0.1,lport=2222')"
     grep -qx 'forcecommand /bin/false' <<< "$include_policy"
+    grep -qx 'passwordauthentication yes' <<< "$include_policy"
+    grep -qx 'permitrootlogin yes' <<< "$include_policy"
     start_sshd
     login "$WORK/ed25519" 0
     login "$WORK/ed25519" 1 127.0.0.2
     stop_sshd
+    cp "$included" "$WORK/included.expected"
+    reject_hardening "Uncertain Include suffix $suffix with valid context"
+    grep -q 'Unsupported SSH Include' "$WORK/guard.log"
+    if grep -q 'Backed up' "$WORK/guard.log"; then
+        echo "FAIL: uncertain Include reached a configuration write" >&2
+        exit 1
+    fi
+    cmp "$WORK/included.expected" "$included"
+    # sshd must still load the hidden Match after refusal.
+    include_policy="$(/usr/sbin/sshd -T -C 'user=root,host=127.0.0.2,addr=127.0.0.2,laddr=127.0.0.1,lport=2222')"
+    grep -qx 'passwordauthentication yes' <<< "$include_policy"
+    grep -qx 'permitrootlogin yes' <<< "$include_policy"
+    source /probe/lib/common.sh
+    source /probe/lib/ssh.sh
+    source /probe/lib/ssh-activation.sh
     (unset SSH_CONNECTION; reject_hardening "Uncertain Include suffix $suffix without context")
     grep -q 'Cannot prove SSH policy without client context' "$WORK/guard.log"
     result=0
@@ -278,9 +295,32 @@ for suffix in '#saved' ' #suffix' '=saved' '=' "'"; do
     cmp "$WORK/dropin.expected" "$DROPIN"
     cmp "$WORK/keys.expected" "$KEYS"
     cmp "$WORK/shadow.expected" /etc/shadow
+    # Recovery must not drop a restriction that affects only another client.
+    printf 'Match Address 127.0.0.2\n    DenyUsers root\n' > "$included"
+    include_policy="$(/usr/sbin/sshd -T -C 'user=root,host=127.0.0.2,addr=127.0.0.2,laddr=127.0.0.1,lport=2222')"
+    grep -qx 'denyusers root' <<< "$include_policy"
+    start_sshd
+    login "$WORK/ed25519" 0
+    login "$WORK/ed25519" 255 127.0.0.2
+    stop_sshd
+    cp "$included" "$WORK/included.expected"
+    if ssh_activation_copy_config "$CONFIG" > "$WORK/recovery-candidate"; then
+        echo "FAIL: uncertain Include entered the recovery configuration" >&2
+        exit 1
+    fi
+    systemctl() { touch "$WORK/unexpected-unit-action"; return 1; }
+    if ssh_activation_prepare > "$WORK/recovery.log" 2>&1; then
+        echo "FAIL: uncertain Include permitted activation" >&2
+        exit 1
+    fi
+    grep -q 'SSH was not stopped' "$WORK/recovery.log"
+    [[ ! -e "$WORK/unexpected-unit-action" ]]
+    [[ ! -e /etc/ssh/ridgeguard-activation-recovery ]]
+    cmp "$WORK/included.expected" "$included"
+    cmp "$WORK/config.expected" "$CONFIG"
     rm "$included"
 done
-echo "PASS: sshd loads altered Include paths, but missing-context setup refuses them."
+echo "PASS: sshd loads altered Include paths; hardening and recovery refuse them with valid context."
 
 reset_case
 sed -i 's/^UseDNS no$/UseDNS yes/' "$CONFIG"

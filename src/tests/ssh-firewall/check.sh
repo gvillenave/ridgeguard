@@ -73,3 +73,63 @@ UFW_STATUS="$(LC_ALL=C ufw status)"
 UFW_ADDED="$(LC_ALL=C ufw show added)"
 ufw_allows_port 2222
 echo "PASS: deny and reject words in allow comments do not block setup or verification."
+
+# A later local file must not silently replace the resolved SSH ports.
+mkdir -p /etc/fail2ban/jail.d
+late_jail=/etc/fail2ban/jail.d/sshd.local
+printf '[sshd]\nport = 22,2222\nbanaction = iptables-multiport\n' > "$late_jail"
+bash modules/06-fail2ban.sh
+wait_for_jail() {
+    local attempt
+    for ((attempt = 0; attempt < 30; attempt++)); do
+        if fail2ban-client status sshd >/dev/null 2>&1; then return 0; fi
+        sleep 1
+    done
+    echo "FAIL: fail2ban SSH jail did not become ready" >&2
+    return 1
+}
+wait_for_jail
+fail2ban_pid="$(systemctl show fail2ban --property=MainPID --value)"
+cp /etc/fail2ban/jail.local /probe/jail.expected
+cp /etc/fail2ban/jail.d/99-ridgeguard-ssh.local /probe/managed.expected
+for policy in \
+    $'[sshd]\nport = 22\nbanaction = iptables-multiport' \
+    $'[sshd]\nport = 22,2222\naction = iptables-multiport[port=22]' \
+    $'[sshd]\nport = 22,2222\naction = iptables-multiport[protocol=udp]' \
+    $'[sshd]\nport = 22,2222\nbanaction = sendmail-whois' \
+    $'[sshd]\nport = 22,2222\naction = ufw[application=OpenSSH,port="22,2222",protocol=tcp]' \
+    $'[sshd]\nport = 22,2222\naction = nftables[port="22,2222",type=custom,rule_match-custom="tcp dport 22"]' \
+    $'[sshd]\nport = 22,2222\naction = nftables[port="22,2222",chain_hook=output]' \
+    $'[sshd]\nport = 22,2222\naction = iptables-multiport[port="22,2222",chain=OUTPUT]' \
+    $'[sshd]\nport = 22,2222\naction = iptables-multiport[port="22,2222",pre-rule="-i lo"]' \
+    $'[sshd]\nport = 22,2222\naction = iptables-multiport[port="22,2222",blocktype=RETURN]'; do
+    printf '%s\n' "$policy" > "$late_jail"
+    cp "$late_jail" /probe/late.expected
+    # An unrelated syntax error must not satisfy an action-coverage test.
+    fail2ban-client -d > /probe/policy.dump
+    if bash modules/06-fail2ban.sh > /probe/fail2ban.out 2>&1; then
+        echo "FAIL: conflicting effective fail2ban action passed setup" >&2
+        exit 1
+    fi
+    grep -q 'Cannot prove fail2ban TCP coverage' /probe/fail2ban.out
+    cmp /probe/jail.expected /etc/fail2ban/jail.local
+    cmp /probe/managed.expected /etc/fail2ban/jail.d/99-ridgeguard-ssh.local
+    cmp /probe/late.expected "$late_jail"
+    [[ "$(systemctl show fail2ban --property=MainPID --value)" == "$fail2ban_pid" ]]
+    [[ "$(fail2ban-client get sshd action iptables-multiport port)" == 22,2222 ]]
+done
+echo "PASS: effective fail2ban port and protocol conflicts preserve policy and the running jail."
+
+printf '[sshd]\nport = 22,2222\nbanaction = iptables-multiport\n' > "$late_jail"
+bash modules/06-fail2ban.sh
+wait_for_jail
+[[ "$(fail2ban-client get sshd action iptables-multiport port)" == 22,2222 ]]
+fail2ban-client set sshd banip 192.0.2.10
+for ((attempt = 0; attempt < 30; attempt++)); do
+    if iptables-save | grep -q '192.0.2.10/32'; then break; fi
+    sleep 1
+done
+iptables-save > /probe/ban.rules
+grep -q -- '--dports 22,2222 -j f2b-sshd' /probe/ban.rules
+grep -q -- '-s 192.0.2.10/32 -j REJECT' /probe/ban.rules
+echo "PASS: the resolved fail2ban action installs a real ban for both SSH ports."
