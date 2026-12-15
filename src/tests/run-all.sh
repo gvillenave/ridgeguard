@@ -96,18 +96,17 @@ fi
 run_section "Penetration Tests"
 
 if command -v docker &>/dev/null && docker compose version &>/dev/null 2>&1; then
-    echo "Running pentest suite (attacker + target containers)..."
+    echo "Running pentest suite on SSH ports 22 and 2222..."
     PENTEST_DIR="$SCRIPT_DIR/pentest"
-    if (cd "$PENTEST_DIR" && docker compose up --build --abort-on-container-exit --exit-code-from attacker 2>&1); then
+    if bash "$PENTEST_DIR/run.sh"; then
         echo "Pentest: PASSED"
     else
         echo "Pentest: FAILED"
         FAILURES=$((FAILURES + 1))
     fi
-    (cd "$PENTEST_DIR" && docker compose down -v 2>/dev/null) || true
 else
     echo "Docker Compose not available — skipping penetration tests"
-    echo "Run with: cd tests/pentest && docker compose up --build --abort-on-container-exit --exit-code-from attacker"
+    echo "Run with: bash tests/pentest/run.sh"
 fi
 
 # --- Summary ---

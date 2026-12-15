@@ -66,9 +66,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Run penetration tests
-        working-directory: src/tests/pentest
         run: |
-          docker compose up --build --abort-on-container-exit --exit-code-from attacker 2>&1 | tee /tmp/pentest-output.log
+          bash src/tests/pentest/run.sh 2>&1 | tee /tmp/pentest-output.log
       - name: Post failure logs to PR
         if: failure() && github.event_name == 'pull_request'
         env:
@@ -85,7 +84,3 @@ jobs:
           </details>
           EOF
           )"
-      - name: Cleanup
-        if: always()
-        working-directory: src/tests/pentest
-        run: docker compose down -v

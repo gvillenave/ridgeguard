@@ -462,6 +462,11 @@ The boot suite checks access before and after a full systemd shutdown/start
 cycle. Containers share a kernel; this does not replace a full VM reboot test.
 Both SSH regression suites run in CI. Verification returns failure for failed
 checks, and setup cannot skip access-sensitive failures.
+The network pentest also runs on SSH ports 22 and 2222. It uses fresh
+authentication probes, rejects connection errors as evidence of authentication
+rejection, and requires a banned source to lose access with a valid key.
+Only the fixture disables OpenSSH per-source penalties, to isolate fail2ban
+enforcement. Its administrative source remains separate from attack sources.
 
 | Test | What It Verifies |
 |------|-----------------|

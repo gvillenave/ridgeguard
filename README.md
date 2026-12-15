@@ -285,13 +285,11 @@ bats tests/unit/*.bats
 docker build -t ridgeguard-test -f tests/integration/Dockerfile .
 docker run --rm ridgeguard-test
 
-# Penetration tests (requires: docker compose)
-cd tests/pentest
-docker compose up --build --abort-on-container-exit --exit-code-from attacker
-docker compose down -v
+# Penetration tests on ports 22 and 2222 (from repository root)
+bash src/tests/pentest/run.sh
 
-# Penetration tests with Dokploy enabled
-DOKPLOY_ENABLED=1 docker compose up --build --abort-on-container-exit --exit-code-from attacker
+# Run only the custom-port case
+bash src/tests/pentest/run.sh 2222
 ```
 
 | Layer | What it tests | Prerequisites |
@@ -305,11 +303,29 @@ DOKPLOY_ENABLED=1 docker compose up --build --abort-on-container-exit --exit-cod
 
 The pentest suite uses two containers (attacker + target) connected via a Docker network:
 
-- **Target**: systemd-enabled Ubuntu 26.04 with all hardening modules applied (rootful Docker routing rules, no Docker daemon)
-- **Attacker**: Probes the target with nmap, sshpass, and SSH to verify hardening works
+- **Target**: systemd-enabled Ubuntu 26.04 with selected hardening modules applied (rootful Docker routing rules, no Docker daemon)
+- **Attacker**: Probes the target with nmap and fresh SSH connections
+
+The runner tests ports 22 and 2222 in isolated Compose projects. It removes its
+containers, network, keys, and image tags on exit. The target uses a private
+cgroup namespace and no host bind mounts. Privileged Docker is required.
+SSH, UFW, fail2ban, and docker-user setup failures stop the target before boot.
+The harness rejects leftover `nologin` files instead of deleting them.
+
+Each authentication assertion opens a fresh connection without an SSH agent or
+connection reuse. Password and keyboard-interactive checks must observe a real
+authentication rejection. A network error cannot satisfy them.
+Negative probes use separate source addresses. A valid-key login from the
+attack address must work before its ban and fail after it. OpenSSH's native
+per-source penalties are disabled only in this fixture, so they cannot hide a
+fail2ban enforcement defect. The separate administrative address must remain usable.
+CI runs both SSH port variants.
+
+The default fixture does not install Dokploy. `DOKPLOY_ENABLED` selects extra
+audit expectations only; those checks need a target with Dokploy already set up.
 
 Test categories:
-- **SSH attacks**: password rejection, key auth, wrong key rejection, fail2ban brute force detection
-- **Network/firewall**: port scanning (only 22/80/443 open, +3000 with Dokploy), blocked ports filtered, UFW policies
+- **SSH attacks**: fresh root/docker key login; password, keyboard-interactive, and wrong-key rejection; fail2ban detection and enforcement
+- **Network/firewall**: selected SSH port plus 80/443, old port 22 blocked in the custom-port fixture, blocked ports filtered, UFW policies
 - **Privilege escalation**: sudo access control, file permissions, SUID audit, user isolation
 - **Config audit**: sysctl params, sshd settings, service status, audit rules, listening services, Dokploy checks
