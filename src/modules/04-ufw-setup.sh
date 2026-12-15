@@ -3,19 +3,33 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../lib/common.sh"
+source "$SCRIPT_DIR/../lib/ssh.sh"
 
 require_root
 
 info "Setting up UFW firewall..."
+
+# Resolve every SSH port before any firewall change.
+if ! SSH_PORTS="$(ssh_required_ports)" || [[ -z "$SSH_PORTS" ]]; then
+    error "Cannot determine required SSH ports; leaving UFW unchanged"
+    exit 1
+fi
+
+if ! ssh_check_root_access; then
+    error "Cannot verify root SSH access; leaving UFW unchanged"
+    exit 1
+fi
 
 # Install ufw if not present
 if ! command_exists ufw; then
     apt_install ufw
 fi
 
-# CRITICAL: Allow SSH FIRST before enabling to prevent lockout
-info "Allowing port 22/tcp (SSH) - must be first!"
-ufw allow 22/tcp
+# Allow all configured, current-session, and socket ports before default deny.
+while IFS= read -r port; do
+    info "Allowing port ${port}/tcp (SSH) - must be first!"
+    ufw allow "${port}/tcp"
+done <<< "$SSH_PORTS"
 
 info "Allowing port 80/tcp (HTTP)..."
 ufw allow 80/tcp
@@ -41,5 +55,5 @@ ufw default allow outgoing
 info "Enabling UFW..."
 ufw --force enable
 
-success "UFW enabled with ports 22, 80, 443 allowed"
+success "UFW enabled with all required SSH ports, HTTP, and HTTPS allowed"
 ufw status verbose

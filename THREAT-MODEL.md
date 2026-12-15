@@ -71,7 +71,7 @@ Internet
 
 | Layer | Control | Status |
 |-------|---------|--------|
-| Authentication | SSH pubkey-only, no passwords | Applied |
+| Authentication | SSH pubkey-only; passwords and keyboard-interactive disabled; PAM account and session controls enabled | Applied |
 | Brute-force protection | Fail2ban (5 retries → 1h ban) | Applied |
 | Network filtering | UFW deny-by-default | Applied |
 | Container isolation | Docker rootless mode + UFW DOCKER-USER rules | Applied |
@@ -114,7 +114,7 @@ Internet
 
 | Surface | Exposure | Protection |
 |---------|----------|------------|
-| SSH (port 22) | Internet | Pubkey-only + fail2ban |
+| SSH (configured ports; default 22) | Internet | Pubkey-only + fail2ban |
 | HTTP/HTTPS (80/443) | Internet (no listener by default) | UFW allows, nothing listening |
 | Docker containers | Isolated by UFW DOCKER-USER rules | Rootless mode + iptables |
 | Kernel network stack | Internet | sysctl hardening |
@@ -126,7 +126,7 @@ Internet
 
 | Surface | Exposure | Protection |
 |---------|----------|------------|
-| SSH (port 22) | Internet | Pubkey-only + fail2ban |
+| SSH (configured ports; default 22) | Internet | Pubkey-only + fail2ban |
 | HTTP (port 80) | Internet | Traefik reverse proxy |
 | HTTPS (port 443) | Internet | Traefik with TLS |
 | Dokploy dashboard (port 3000) | Internet | Username/password + optional 2FA |
@@ -144,22 +144,39 @@ Internet
 
 ## 5. Module-by-Module Security Review
 
+### Module 02 — Root SSH Access Prerequisites
+
+Setup validates key data and authorization options. It requires a usable
+administrative key, checks root path ownership, and repairs ordinary key file
+permissions. It does not remove per-key restrictions or clear account expiry.
+Unresolved restrictions stop access-sensitive steps.
+
 ### Module 03 — SSH Hardening
 
-**Finding: CRITICAL — PermitRootLogin is set to "yes"**
+**Finding: HIGH — A stolen authorized root key grants direct root access**
 
-```bash
-set_sshd_option "PermitRootLogin" "yes"
+```text
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+UsePAM yes
 ```
 
-Direct root SSH login is enabled. While password authentication is disabled (pubkey-only), this still:
-- Exposes the root account to key-based attacks
-- Violates CIS Benchmark 5.2.10 (should be "no" or "prohibit-password")
-- Provides no privilege separation — a compromised key gives immediate root
+SSH permits key authentication for root. Password and keyboard-interactive authentication are disabled. PAM remains enabled for account and session controls; it does not enable these authentication methods.
 
-**Recommendation:** Change to `prohibit-password` (allows pubkey but blocks password) or `no` (forces login as unprivileged user first, then `sudo`).
+Setup checks root access prerequisites before activation. Invalid configuration
+or an unresolved root access blocker restores all edited SSH files.
+
+A stolen private key authorized for root still grants immediate root access. The impact is critical; the overall risk is high.
+
+**Recommendation:** Set `PermitRootLogin no` after you verify non-root access and restrict sudo rights. Use a non-root account for administration. An account with `NOPASSWD:ALL` still grants immediate root access (see Module 11).
 
 ### Module 04 — UFW Setup
+
+UFW permits effective SSH listener ports, the current connection port, and
+active SSH socket ports before it applies default-deny input.
+Port discovery and root access checks must succeed before firewall changes.
 
 **Finding: LOW — No rate limiting at the firewall level**
 
@@ -173,9 +190,10 @@ The DOCKER-USER iptables chain rules work correctly with rootless Docker. Howeve
 
 ### Module 06 — Fail2ban
 
-**Finding: LOW — maxretry was 5 (now 3)**
+**Finding: LOW — SSH-only brute-force protection**
 
-Five failed SSH attempts before a ban allows a moderate brute-force window. CIS recommends maxretry=3. The 1-hour ban duration is reasonable.
+The SSH jail permits three failures in ten minutes before a one-hour ban.
+Its port override follows the required SSH ports, including custom ports.
 
 **Missing:** No jails for HTTP/HTTPS brute-force (relevant when web services are deployed).
 
@@ -200,6 +218,13 @@ Current watches cover identity files, SSH config, and sudo. Missing:
 - Kernel module loading (`-a always,exit -F arch=b64 -S init_module`)
 - Network configuration changes
 - Time change events
+
+### Module 10 — SSH Activation and Boot
+
+Setup checks root access before it changes SSH units. It preserves socket
+activation where configured, regenerates socket settings, enables a boot
+entrypoint, and checks that configured ports listen.
+These checks do not prove access from every client or route.
 
 ### Module 11 — Docker User
 
@@ -232,7 +257,7 @@ Rootless Docker runs the daemon and containers under an unprivileged user with U
 
 | Threat | Category | Scenario | Likelihood | Impact | Mitigation |
 |--------|----------|----------|------------|--------|------------|
-| T1 | Spoofing | Attacker uses stolen SSH key to log in as root | Medium | Critical | PermitRootLogin=yes allows direct root access. Change to "no" and force sudo |
+| T1 | Spoofing | Attacker uses stolen SSH key to log in as root | Medium | Critical | `PermitRootLogin prohibit-password` still permits root key authentication. Set `PermitRootLogin no` after you verify non-root access and restrict sudo rights |
 | T2 | Spoofing | SSH brute-force against key auth | Very Low | Critical | Pubkey-only makes password brute-force impossible. Key brute-force infeasible |
 | T3 | Tampering | Attacker modifies sshd_config to re-enable passwords | Low | Critical | Auditd watches sshd_config. Alert on changes |
 | T4 | Tampering | Container escape to host filesystem | Low | High | Rootless Docker + UID remapping limits blast radius |
@@ -244,7 +269,7 @@ Rootless Docker runs the daemon and containers under an unprivileged user with U
 
 ### Key Standalone Risks (Ranked)
 
-1. **PermitRootLogin=yes + stolen SSH key = immediate root compromise** (Critical)
+1. **A stolen authorized root SSH key grants immediate root access despite `PermitRootLogin prohibit-password`** (High risk; Critical impact)
 2. **NOPASSWD:ALL for docker user = no privilege boundary** (High)
 3. **No remote logging = logs can be destroyed by attacker** (Medium)
 4. **No file integrity monitoring = silent config tampering** (Medium)
@@ -369,14 +394,13 @@ Internet
 
 | Priority | Action | Addresses |
 |----------|--------|-----------|
-| **P0** | Change `PermitRootLogin` from `yes` to `prohibit-password` or `no` | S1 |
+| **P1** | Set `PermitRootLogin no` after you verify non-root access and restrict sudo rights | S1, S2 |
 | **P0** | Replace `NOPASSWD:ALL` with command-specific sudo whitelist | S2 |
 | **P1** | Add `MaxAuthTries 3`, `ClientAliveInterval 300`, `ClientAliveCountMax 2` to sshd_config | S1, S5 |
 | **P1** | Add kernel hardening: `dmesg_restrict=1`, `kptr_restrict=2`, `yama.ptrace_scope=1` | S8 |
 | **P1** | Configure remote syslog or log forwarding | S3 |
 | **P2** | Add fail2ban jails for HTTP auth failures (when web services deployed) | S7 |
 | **P2** | Install AIDE or similar file integrity monitoring | S4 |
-| **P2** | Reduce fail2ban `maxretry` from 5 to 3 (done) | S5 |
 | **P3** | Add auditd rules for cron, kernel modules, network config changes | S3 |
 | **P3** | Consider disabling IPv6 if unused | S7 |
 
@@ -414,7 +438,14 @@ Internet
 
 ## Appendix: Test Coverage Assessment
 
-The existing test suite validates many security controls:
+The test suite validates many security controls:
+
+SSH regressions use fresh connections and test invalid keys, account expiry,
+socket and service startup, custom listener ports, UFW, and fail2ban.
+The boot suite checks access before and after a full systemd shutdown/start
+cycle. Containers share a kernel; this does not replace a full VM reboot test.
+Both SSH regression suites run in CI. Verification returns failure for failed
+checks, and setup cannot skip access-sensitive failures.
 
 | Test | What It Verifies |
 |------|-----------------|

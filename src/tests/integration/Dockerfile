@@ -16,13 +16,14 @@ RUN for attempt in 1 2 3; do \
     done \
     && rm -rf /var/lib/apt/lists/*
 
-# Create a fake authorized_keys so module 02 doesn't prompt for input
+# Generate a disposable, valid key so module 02 does not prompt for input.
 RUN mkdir -p /root/.ssh && \
-    echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyForDockerIntegrationTest test@integration" > /root/.ssh/authorized_keys && \
+    ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/test_key && \
+    cp /root/.ssh/test_key.pub /root/.ssh/authorized_keys && \
     chmod 700 /root/.ssh && \
     chmod 600 /root/.ssh/authorized_keys
 
-# Create a minimal sshd_config for testing
+# Create a minimal sshd_config for tests.
 RUN mkdir -p /etc/ssh && \
     echo "Port 22" > /etc/ssh/sshd_config && \
     echo "#PasswordAuthentication yes" >> /etc/ssh/sshd_config && \

@@ -7,20 +7,20 @@ Automated toolset for bootstrapping a fresh Ubuntu 26.04 server with security ha
 | Step | Module | Description |
 |------|--------|-------------|
 | 01 | system-update | Runs `apt update && apt upgrade` |
-| 02 | ssh-key-setup | Prompts for SSH public key if `authorized_keys` is empty |
-| 03 | ssh-hardening | Disables password auth, enables pubkey, disables PAM, allows root |
-| 04 | ufw-setup | Enables UFW with deny-by-default, allows ports 22, 80, 443 |
+| 02 | ssh-key-setup | Validates root keys and repairs key file permissions; prompts if no key exists |
+| 03 | ssh-hardening | Disables password and keyboard-interactive auth, retains PAM, allows root keys |
+| 04 | ufw-setup | Allows required SSH ports before deny-by-default, plus ports 80 and 443 |
 | 05 | ufw-docker-rules | Adds Docker-compatible iptables rules to UFW |
 | 06 | fail2ban | Installs fail2ban with SSH jail protection |
 | 07 | sysctl-hardening | Hardens kernel network parameters (SYN cookies, anti-spoofing, etc.) |
 | 08 | unattended-upgrades | Enables automatic Ubuntu security updates |
 | 09 | logwatch | Installs logwatch (postfix bound to loopback) and auditd for log monitoring |
-| 10 | ssh-restart | Restarts the SSH service |
+| 10 | ssh-restart | Checks root access, updates SSH listeners, and ensures SSH starts at boot |
 | 11 | docker-user | Creates a `docker` user with sudo privileges |
 | 12 | docker-engine | Installs Docker Engine in rootful (default) or rootless mode, or skips it |
 | 13 | lazydocker | *(optional)* Installs lazydocker for terminal-based container management |
 | 14 | dokploy | *(optional)* Installs Dokploy self-hosted PaaS |
-| 15 | verify | Checks all services and prints a status report |
+| 15 | verify | Checks services and access prerequisites; returns failure if a check fails |
 
 ## Prerequisites
 
@@ -114,14 +114,38 @@ sudo bash modules/04-ufw-setup.sh
 
 **Firewall (UFW):**
 - Default: deny incoming, allow outgoing
-- Open ports: 22 (SSH), 80 (HTTP), 443 (HTTPS)
+- Open ports: configured SSH ports (22 by default), 80 (HTTP), 443 (HTTPS)
+- Keeps the current SSH connection port and active SSH socket ports open during setup
 - Docker-compatible rules via ufw-docker
 
 **SSH (`/etc/ssh/sshd_config`):**
 - Password authentication: disabled
 - Public key authentication: enabled
-- PAM: disabled
+- Keyboard-interactive authentication: disabled
+- PAM: enabled for account and session controls
 - Root login: allowed (key-only)
+
+Setup applies this policy to the main configuration and standard
+`/etc/ssh/sshd_config.d/*.conf` drop-ins, including `Match` overrides.
+It refuses custom or nested `Include` paths before it changes any file.
+It checks the effective root policy and restores all edited files if a write
+or validation fails. Root's password entry stays unchanged.
+
+Setup validates root key content and permissions before it activates SSH changes.
+It also checks authorization options and requires a currently usable
+administrative key. A key with a forced command, source restriction, or
+certificate-only role does not by itself prove administrative access.
+Setup preserves these restrictions and stops if no suitable key remains.
+It reports expired accounts and forced password changes without clearing them.
+It handles both SSH socket activation and service startup at boot.
+Verification checks these prerequisites, but it cannot prove that your own
+private key works from your network. Keep the current session open until a
+second, fresh connection succeeds.
+
+Failures in key setup, SSH hardening, UFW setup, SSH restart, or final verification
+cannot be skipped. Other failed steps still make setup return failure.
+Strict reverse-path filtering still requires a symmetric management route.
+Review that policy before setup on multi-NIC or policy-routed hosts.
 
 **Fail2ban:**
 - SSH jail with 1h ban, 3 max retries in 10m window
@@ -177,6 +201,40 @@ sudo ufw route allow proto tcp from any to any port 8080
 ## Testing
 
 The toolset includes four testing layers:
+
+### Local root SSH login regression test
+
+Run this isolated Ubuntu test from the repository root:
+
+```bash
+bash src/tests/ssh-login/run.sh
+```
+
+The test uses real SSH key authentication on container loopback. It requires
+root key login to succeed after SSH hardening and a daemon restart, including
+accounts with locked password entries. It also checks that other authentication
+methods stay disabled. It does not expose a host port or change host accounts.
+It restarts the SSH daemon, not the host. The script removes its test container
+and image tag after the test.
+
+An unexpected login result makes the test fail.
+
+### Local SSH boot regression test
+
+```bash
+bash src/tests/ssh-boot/run.sh
+```
+
+This test needs privileged Docker containers with private cgroup namespaces.
+It uses an internal Docker network, no host ports, and no host bind mounts.
+It tests custom SSH ports, a stale socket listener, disabled service startup,
+explicit `ListenAddress` ports, UFW, fail2ban, and fresh root key login before and after a full systemd
+shutdown/start cycle. Containers share the Docker host kernel; this is not
+a separate kernel reboot. The script removes its own test resources.
+
+Both SSH regression suites run in CI.
+
+### Existing test suites
 
 **Run all tests:**
 ```bash

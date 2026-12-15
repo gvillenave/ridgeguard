@@ -66,6 +66,20 @@ if command -v docker &>/dev/null; then
         echo "Integration: FAILED (build error)"
         FAILURES=$((FAILURES + 1))
     fi
+    run_section "Root SSH Login Regression"
+    if bash "$SCRIPT_DIR/ssh-login/run.sh"; then
+        echo "Root SSH login: PASSED"
+    else
+        echo "Root SSH login: FAILED"
+        FAILURES=$((FAILURES + 1))
+    fi
+    run_section "Root SSH Boot Regression"
+    if bash "$SCRIPT_DIR/ssh-boot/run.sh"; then
+        echo "Root SSH boot: PASSED"
+    else
+        echo "Root SSH boot: FAILED"
+        FAILURES=$((FAILURES + 1))
+    fi
 else
     echo "Docker not available — skipping integration tests"
     echo "Run integration tests with: docker build -t ridgeguard-test -f tests/integration/Dockerfile . && docker run --rm ridgeguard-test"

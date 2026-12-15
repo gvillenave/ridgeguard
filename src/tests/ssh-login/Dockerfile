@@ -1,0 +1,16 @@
+FROM ubuntu:26.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssh-server openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /probe
+COPY src/lib/common.sh lib/common.sh
+COPY src/lib/ssh.sh lib/ssh.sh
+COPY src/modules/02-ssh-key-setup.sh modules/02-ssh-key-setup.sh
+COPY src/modules/03-ssh-hardening.sh modules/03-ssh-hardening.sh
+COPY src/modules/10-ssh-restart.sh modules/10-ssh-restart.sh
+COPY src/tests/ssh-login/matrix.sh matrix.sh
+
+CMD ["bash", "/probe/matrix.sh"]

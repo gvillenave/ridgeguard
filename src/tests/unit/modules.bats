@@ -39,7 +39,7 @@ teardown() {
 
 # --- 03-ssh-hardening: full config transformation ---
 
-@test "SSH hardening applies all four settings to a typical sshd_config" {
+@test "SSH hardening applies all five settings to a typical sshd_config" {
     cat > "$TEST_TMP/sshd_config" << 'EOF'
 # Authentication:
 #PubkeyAuthentication yes
@@ -49,33 +49,37 @@ PasswordAuthentication yes
 EOF
 
     set_sshd_option "PasswordAuthentication" "no" "$TEST_TMP/sshd_config"
+    set_sshd_option "KbdInteractiveAuthentication" "no" "$TEST_TMP/sshd_config"
     set_sshd_option "PubkeyAuthentication" "yes" "$TEST_TMP/sshd_config"
-    set_sshd_option "UsePAM" "no" "$TEST_TMP/sshd_config"
-    set_sshd_option "PermitRootLogin" "yes" "$TEST_TMP/sshd_config"
+    set_sshd_option "UsePAM" "yes" "$TEST_TMP/sshd_config"
+    set_sshd_option "PermitRootLogin" "prohibit-password" "$TEST_TMP/sshd_config"
 
     grep -q "^PasswordAuthentication no$" "$TEST_TMP/sshd_config"
     grep -q "^PubkeyAuthentication yes$" "$TEST_TMP/sshd_config"
-    grep -q "^UsePAM no$" "$TEST_TMP/sshd_config"
-    grep -q "^PermitRootLogin yes$" "$TEST_TMP/sshd_config"
+    grep -q "^KbdInteractiveAuthentication no$" "$TEST_TMP/sshd_config"
+    grep -q "^UsePAM yes$" "$TEST_TMP/sshd_config"
+    grep -q "^PermitRootLogin prohibit-password$" "$TEST_TMP/sshd_config"
 }
 
 @test "SSH hardening is idempotent" {
     cat > "$TEST_TMP/sshd_config" << 'EOF'
 PasswordAuthentication no
+KbdInteractiveAuthentication no
 PubkeyAuthentication yes
-UsePAM no
-PermitRootLogin yes
+UsePAM yes
+PermitRootLogin prohibit-password
 EOF
 
     set_sshd_option "PasswordAuthentication" "no" "$TEST_TMP/sshd_config"
+    set_sshd_option "KbdInteractiveAuthentication" "no" "$TEST_TMP/sshd_config"
     set_sshd_option "PubkeyAuthentication" "yes" "$TEST_TMP/sshd_config"
-    set_sshd_option "UsePAM" "no" "$TEST_TMP/sshd_config"
-    set_sshd_option "PermitRootLogin" "yes" "$TEST_TMP/sshd_config"
+    set_sshd_option "UsePAM" "yes" "$TEST_TMP/sshd_config"
+    set_sshd_option "PermitRootLogin" "prohibit-password" "$TEST_TMP/sshd_config"
 
-    # Should still have exactly 4 lines (no duplicates)
+    # Keep exactly five lines (no duplicates).
     local count
     count="$(wc -l < "$TEST_TMP/sshd_config")"
-    [[ "$count" -eq 4 ]]
+    [[ "$count" -eq 5 ]]
 }
 
 # --- 05-ufw-docker-rules: idempotency marker ---

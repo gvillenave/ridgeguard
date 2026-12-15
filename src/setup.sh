@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/common.sh"
+source "$SCRIPT_DIR/lib/ssh.sh"
 
 MODULES_DIR="$SCRIPT_DIR/modules"
 START_FROM=1
@@ -187,6 +188,27 @@ fi
 echo ""
 
 declare -A results
+continued_failures=0
+
+run_module() {
+    # A resume can skip the key module. Check before SSH or UFW changes.
+    if [[ "$step_num" == 3 || "$step_num" == 4 || "$step_num" == 10 ]]; then
+        local preflight_mode=()
+        [[ "$step_num" != 3 ]] || preflight_mode=(--pending-hardening)
+        if ! ssh_check_root_access "${preflight_mode[@]}"; then
+            error "Root SSH access preflight failed; repair keys or account restrictions before module $step_num"
+            return 1
+        fi
+    fi
+    if [[ "$step_num" == 4 ]]; then
+        local ports
+        if ! ports="$(ssh_required_ports)" || [[ -z "$ports" ]]; then
+            error "Cannot determine safe SSH ports before UFW activation"
+            return 1
+        fi
+    fi
+    bash "$1"
+}
 
 for module in "${modules[@]}"; do
     module_name="$(basename "$module")"
@@ -221,7 +243,7 @@ for module in "${modules[@]}"; do
     step "$step_num" "$total" "$desc"
 
     while true; do
-        if bash "$module"; then
+        if run_module "$module"; then
             success "$module_name completed"
             results["$module_name"]="OK"
             break
@@ -229,16 +251,36 @@ for module in "${modules[@]}"; do
             error "$module_name failed"
             results["$module_name"]="FAILED"
 
+            if ! (: < /dev/tty) 2>/dev/null; then
+                error "No terminal available; setup stops after a failed module"
+                exit 1
+            fi
+            critical=0
+            case "$step_num" in
+                2|3|4|10|15) critical=1 ;;
+            esac
             echo "" >&2
             echo -e "${YELLOW}What would you like to do?${RESET}" >&2
-            echo "  [C] Continue to next module" >&2
+            if [[ "$critical" == 0 ]]; then
+                echo "  [C] Continue to next module" >&2
+            fi
             echo "  [R] Retry this module" >&2
             echo "  [A] Abort setup" >&2
 
             while true; do
-                read -r -p "Choice [C/R/A]: " choice < /dev/tty
+                prompt="Choice [R/A]: "
+                [[ "$critical" == 0 ]] && prompt="Choice [C/R/A]: "
+                if ! read -r -p "$prompt" choice < /dev/tty; then
+                    error "Cannot read a choice; setup aborted"
+                    exit 1
+                fi
                 case "${choice,,}" in
                     c)
+                        if [[ "$critical" == 1 ]]; then
+                            echo "Safety-critical modules cannot be skipped. Enter R or A." >&2
+                            continue
+                        fi
+                        continued_failures=$((continued_failures + 1))
                         warn "Skipping $module_name, continuing..."
                         break 2
                         ;;
@@ -251,7 +293,7 @@ for module in "${modules[@]}"; do
                         exit 1
                         ;;
                     *)
-                        echo "Please enter C, R, or A" >&2
+                        echo "Please enter one of the listed choices" >&2
                         ;;
                 esac
             done
@@ -278,4 +320,8 @@ for module in "${modules[@]}"; do
 done
 
 echo ""
+if (( continued_failures > 0 )); then
+    error "Setup incomplete: $continued_failures failed module(s) were skipped"
+    exit 1
+fi
 success "Setup complete!"
