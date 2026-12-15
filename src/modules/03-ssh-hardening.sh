@@ -105,41 +105,13 @@ mkdir -p /run/sshd
 
 # Validate configuration
 info "Validating sshd configuration..."
-valid=1
 if ! sshd -t 2>&1; then
-    valid=0
-else
-    # Check the root policy for the current SSH connection, if one exists.
-    context="user=root,host=localhost,addr=127.0.0.1"
-    if [[ -n "${SSH_CONNECTION:-}" ]]; then
-        read -r client_addr _ server_addr server_port <<< "$SSH_CONNECTION"
-        context="user=root,host=$client_addr,addr=$client_addr,laddr=$server_addr,lport=$server_port"
-    fi
-    if effective="$(sshd -T -C "$context" 2>&1)"; then
-        for option in "passwordauthentication no" "kbdinteractiveauthentication no" \
-                      "pubkeyauthentication yes" "usepam yes"; do
-            if ! grep -qx "$option" <<< "$effective"; then
-                error "Effective root SSH policy does not contain: $option"
-                valid=0
-            fi
-        done
-        if ! grep -qxE 'permitrootlogin (prohibit-password|without-password)' <<< "$effective"; then
-            error "Effective root SSH policy does not require key-only root login"
-            valid=0
-        fi
-    else
-        error "$effective"
-        valid=0
-    fi
-fi
-if [[ "$valid" == 1 ]]; then
-    if ! ssh_check_root_access; then
-        error "Root SSH access preflight failed after hardening"
-        exit 1
-    fi
-    COMMITTED=1
-    success "SSH hardening applied (sshd will be restarted later)"
-else
     error "sshd configuration validation failed! Restoring backup..."
     exit 1
 fi
+if ! ssh_check_root_access --hardened; then
+    error "Root SSH access preflight failed after hardening; restoring backup"
+    exit 1
+fi
+COMMITTED=1
+success "SSH hardening applied (sshd will be restarted later)"

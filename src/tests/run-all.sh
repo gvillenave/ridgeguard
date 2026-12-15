@@ -80,6 +80,13 @@ if command -v docker &>/dev/null; then
         echo "Root SSH boot: FAILED"
         FAILURES=$((FAILURES + 1))
     fi
+    run_section "SSH Firewall Regression"
+    if bash "$SCRIPT_DIR/ssh-firewall/run.sh"; then
+        echo "SSH firewall: PASSED"
+    else
+        echo "SSH firewall: FAILED"
+        FAILURES=$((FAILURES + 1))
+    fi
 else
     echo "Docker not available — skipping integration tests"
     echo "Run integration tests with: docker build -t ridgeguard-test -f tests/integration/Dockerfile . && docker run --rm ridgeguard-test"

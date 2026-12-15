@@ -19,6 +19,8 @@ setup() {
         "$PROJECT_DIR/modules/15-verify.sh" > "$TEST_TMP/verify.sh"
     mv "$TEST_TMP/verify.sh" "$TEST_TMP/modules/15-verify.sh"
     cp "$PROJECT_DIR/lib/common.sh" "$TEST_TMP/lib/common.sh"
+    cp "$PROJECT_DIR/lib/firewall.sh" "$TEST_TMP/lib/firewall.sh"
+    : > "$TEST_TMP/ufw-added"
     cat >> "$TEST_TMP/lib/common.sh" <<'EOF'
 require_root() { :; }
 check_os() { :; }
@@ -41,7 +43,13 @@ ss() {
     printf '%s\n' 'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:*' \
         'LISTEN 0 128 [::]:2200 [::]:*'
 }
-ufw() { cat "$TEST_TMP/ufw-status"; }
+ufw() {
+    if [[ "$*" == "show added" ]]; then
+        cat "$TEST_TMP/ufw-added"
+    else
+        cat "$TEST_TMP/ufw-status"
+    fi
+}
 fail2ban-client() { return 0; }
 dpkg() { return 0; }
 curl() { echo unknown; }
@@ -56,13 +64,20 @@ ssh_required_ports() {
     [[ "${MOCK_PORT_FAIL:-0}" == 0 ]] || return 1
     printf '%s\n' 2222 2200 2022
 }
-ssh_check_root_access() { [[ "${MOCK_ROOT_FAIL:-0}" == 0 ]]; }
+ssh_check_root_access() {
+    if [[ "${1:-}" == --hardened ]]; then
+        [[ "${MOCK_POLICY_FAIL:-0}" == 0 ]]
+    else
+        [[ "${MOCK_ROOT_FAIL:-0}" == 0 ]]
+    fi
+}
 EOF
     echo '# BEGIN UFW AND DOCKER' > "$TEST_TMP/after.rules"
     touch "$TEST_TMP/sysctl.conf"
     cat > "$TEST_TMP/ufw-status" <<'EOF'
 Status: active
 2222/tcp                   ALLOW       Anywhere
+2200/tcp                   ALLOW IN    Anywhere
 2200/tcp (v6)              ALLOW IN    Anywhere (v6)
 2022/tcp                   ALLOW       Anywhere
 80/tcp                     ALLOW       Anywhere
@@ -100,6 +115,46 @@ EOF
     [[ "$output" == *"UFW port 2200 not allowed"* ]]
     [[ "$output" == *"UFW port 2022 not allowed"* ]]
     [[ "$output" == *"Verification failed: 3 check(s)"* ]]
+}
+
+@test "verification rejects source deny plus later global allow in active status" {
+    printf '%s\n' '2222/tcp DENY IN 192.0.2.10' > "$TEST_TMP/deny"
+    cat "$TEST_TMP/ufw-status" >> "$TEST_TMP/deny"
+    mv "$TEST_TMP/deny" "$TEST_TMP/ufw-status"
+    run bash "$TEST_TMP/modules/15-verify.sh"
+    [[ "$status" -ne 0 ]]
+    [[ "$output" == *"UFW port 2222 not allowed"* ]]
+}
+
+@test "verification rejects saved source deny even when status shows a global allow" {
+    echo 'ufw deny from 192.0.2.10 to any port 2222 proto tcp' > "$TEST_TMP/ufw-added"
+    run bash "$TEST_TMP/modules/15-verify.sh"
+    [[ "$status" -ne 0 ]]
+    [[ "$output" == *"UFW port 2222 not allowed"* ]]
+}
+
+@test "verification rejects IPv6-only allow for IPv4 listener and current session" {
+    sed 's/^2222\/tcp /2222\/tcp (v6) /' "$TEST_TMP/ufw-status" > "$TEST_TMP/v6-status"
+    mv "$TEST_TMP/v6-status" "$TEST_TMP/ufw-status"
+    export SSH_CONNECTION='192.0.2.10 55000 192.0.2.20 2222'
+    run bash "$TEST_TMP/modules/15-verify.sh"
+    [[ "$status" -ne 0 ]]
+    [[ "$output" == *"UFW port 2222 not allowed"* ]]
+}
+
+@test "verification rejects source-restricted allow as proof of general access" {
+    sed 's/^2222\/tcp .*$/2222\/tcp ALLOW IN 192.0.2.10/' "$TEST_TMP/ufw-status" > "$TEST_TMP/source-status"
+    mv "$TEST_TMP/source-status" "$TEST_TMP/ufw-status"
+    run bash "$TEST_TMP/modules/15-verify.sh"
+    [[ "$status" -ne 0 ]]
+    [[ "$output" == *"UFW port 2222 not allowed"* ]]
+}
+
+@test "verification ignores outbound and unrelated inbound denies" {
+    printf '%s\n' '2222/tcp DENY OUT Anywhere' '25/tcp DENY IN Anywhere' >> "$TEST_TMP/ufw-status"
+    printf '%s\n' 'ufw deny out 2222/tcp' 'ufw deny 25/tcp' > "$TEST_TMP/ufw-added"
+    run bash "$TEST_TMP/modules/15-verify.sh"
+    [[ "$status" -eq 0 ]]
 }
 
 @test "verification aggregates policy, account, service, and listener failures" {

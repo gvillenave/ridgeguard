@@ -136,8 +136,23 @@ It also checks authorization options and requires a currently usable
 administrative key. A key with a forced command, source restriction, or
 certificate-only role does not by itself prove administrative access.
 Setup preserves these restrictions and stops if no suitable key remains.
+The first entry for a key identity controls its eligibility. Later duplicates
+cannot override an earlier restriction. Keys must also satisfy the effective
+algorithm, minimum RSA size, and revocation policy on each target listener.
+Binary key files and server-side forced commands stop administrative setup.
+Key expiry must include an explicit `Z` or `UTC` suffix. Setup does not infer
+the SSH daemon's timezone from the caller's environment.
+With `UseDNS yes`, setup requires a forward-confirmed client hostname.
+Uncertain name resolution stops setup instead of bypassing `Match Host` rules.
 It reports expired accounts and forced password changes without clearing them.
 It handles both SSH socket activation and service startup at boot.
+If replacement activation fails, setup restores the working listener and
+returns failure.
+Recovery keeps a private configuration copy under
+`/etc/ssh/ridgeguard-activation-recovery` and managed SSH unit overrides for
+the next boot. Review these files with console access available before a retry;
+do not remove them blindly. Custom service commands, SSH options, ambiguous
+Include scope, or existing recovery files stop activation before SSH is stopped.
 Verification checks these prerequisites, but it cannot prove that your own
 private key works from your network. Keep the current session open until a
 second, fresh connection succeeds.
@@ -146,6 +161,13 @@ Failures in key setup, SSH hardening, UFW setup, SSH restart, or final verificat
 cannot be skipped. Other failed steps still make setup return failure.
 Strict reverse-path filtering still requires a symmetric management route.
 Review that policy before setup on multi-NIC or policy-routed hosts.
+
+UFW setup checks saved rules even when the firewall is inactive. An inbound
+deny or reject that overlaps an SSH port requires manual review. Setup does
+not remove or reorder that rule. Verification requires unrestricted IPv4
+allows and IPv6 allows when an IPv6 or ambiguous wildcard listener needs them.
+These conservative checks can refuse valid restricted or IPv6-only policies.
+They do not evaluate custom iptables/nftables rules or prove external access.
 
 **Fail2ban:**
 - SSH jail with 1h ban, 3 max retries in 10m window
@@ -233,6 +255,16 @@ shutdown/start cycle. Containers share the Docker host kernel; this is not
 a separate kernel reboot. The script removes its own test resources.
 
 Both SSH regression suites run in CI.
+
+### Local SSH firewall regression test
+
+```bash
+bash src/tests/ssh-firewall/run.sh
+```
+
+This isolated privileged container test checks active and inactive UFW conflicts
+and verifies that a source-specific deny cannot hide behind a global allow.
+It also runs in CI. No host ports or host bind mounts are used.
 
 ### Existing test suites
 

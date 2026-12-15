@@ -64,9 +64,14 @@ ssh_listen_endpoint_port() {
     printf '%s\n' "$((10#$port))"
 }
 
+# Global-only fields still need a complete test context when Match uses ports.
+ssh_global_config() {
+    sshd -T -C 'user=root,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22'
+}
+
 ssh_configured_endpoints() {
     local config endpoints endpoint
-    config="$(sshd -T)" || { error "Cannot read effective SSH configuration"; return 1; }
+    config="$(ssh_global_config)" || { error "Cannot read effective SSH configuration"; return 1; }
     endpoints="$(awk '$1 == "listenaddress" {if (NF != 2) exit 1; print $2}' <<< "$config")" ||
         { error "Invalid configured SSH listener"; return 1; }
     [[ -n "$endpoints" ]] || { error "SSH configuration has no listeners"; return 1; }
@@ -130,22 +135,19 @@ ssh_required_ports() {
 }
 
 # Parse only documented OpenSSH absolute dates. Compare the formatted result
-# to reject calendar normalization. Z/UTC suffixes mean UTC; otherwise use TZ.
+# to reject calendar normalization. Do not infer the daemon's TZ from the caller.
 ssh_key_expiry_epoch() {
-    local value="$1" digits iso parsed epoch formatted utc=0
+    local value="$1" digits iso parsed epoch formatted
     case "$value" in
-        *[zZ]) utc=1; value="${value%?}" ;;
-        *[uU][tT][cC]) utc=1; value="${value%???}" ;;
+        *[zZ]) value="${value%?}" ;;
+        *[uU][tT][cC]) value="${value%???}" ;;
+        *) error "SSH key expiry-time needs an explicit Z or UTC suffix"; return 1 ;;
     esac
     [[ "$value" =~ ^[0-9]{8}([0-9]{4}|[0-9]{6})?$ ]] || return 1
     digits="${value}000000"
     digits="${digits:0:14}"
     iso="${digits:0:4}-${digits:4:2}-${digits:6:2} ${digits:8:2}:${digits:10:2}:${digits:12:2}"
-    if [[ "$utc" == 1 ]]; then
-        parsed="$(date -u -d "$iso" '+%s %Y%m%d%H%M%S' 2>/dev/null)" || return 1
-    else
-        parsed="$(date -d "$iso" '+%s %Y%m%d%H%M%S' 2>/dev/null)" || return 1
-    fi
+    parsed="$(date -u -d "$iso" '+%s %Y%m%d%H%M%S' 2>/dev/null)" || return 1
     read -r epoch formatted <<< "$parsed"
     [[ "$epoch" =~ ^[0-9]+$ && "$formatted" == "$digits" ]] && (( epoch > 0 )) || return 1
     printf '%s\n' "$epoch"
@@ -211,6 +213,7 @@ ssh_key_from_valid() {
 
 # Return 1/0 on stdout for usable/restricted-or-expired. A nonzero exit means
 # malformed options. Never evaluate shell text or print option values.
+# An optional third argument, --metadata, appends the public key type and blob.
 ssh_key_options_status() {
     local rest="$1" now="$2" token name value has_value closed seen="," usable=1 expiry
     rest="${rest#"${rest%%[![:space:]]*}"}"
@@ -284,33 +287,97 @@ ssh_key_options_status() {
     # Certificate contents can impose more constraints. Do not count a
     # certificate or a CA blob as proof of general administrative access.
     [[ "$token" != *-cert-* ]] || usable=0
-    printf '%s\n' "$usable"
+    if [[ "${3:-}" == --metadata ]]; then
+        rest="${rest#"$token"}"
+        rest="${rest#"${rest%%[![:space:]]*}"}"
+        printf '%s %s %s\n' "$usable" "$token" "${rest%%[[:space:]]*}"
+    else
+        printf '%s\n' "$usable"
+    fi
+}
+
+# Check the effective algorithms, RSA size and revocation policy for one key.
+# The caller passes a validated single-key file, its type and fingerprint.
+ssh_key_policy_allows() {
+    local file="$1" type="$2" bits="$3" fingerprint="$4" config="$5"
+    local algorithms minimum revoked magic fingerprints algorithm
+    algorithms="$(awk '$1 == "pubkeyacceptedalgorithms" {print $2}' <<< "$config")"
+    minimum="$(awk '$1 == "requiredrsasize" {print $2}' <<< "$config")"
+    revoked="$(awk '$1 == "revokedkeys" {print substr($0, 13)}' <<< "$config")"
+    [[ -n "$algorithms" && "$minimum" =~ ^[0-9]{1,9}$ && -n "$revoked" ]] || {
+        error "Cannot establish effective SSH key policy"; return 1;
+    }
+    if [[ "$type" == ssh-rsa ]]; then
+        (( bits >= 10#$minimum )) || return 1
+        for algorithm in rsa-sha2-512 rsa-sha2-256 ssh-rsa; do
+            [[ ",$algorithms," != *",$algorithm,"* ]] || break
+        done
+        [[ ",$algorithms," == *",$algorithm,"* ]] || return 1
+    else
+        [[ ",$algorithms," == *",$type,"* ]] || return 1
+    fi
+    [[ "$revoked" != none ]] || return 0
+    [[ "$revoked" == /* && -f "$revoked" && -r "$revoked" ]] || {
+        error "Cannot read SSH RevokedKeys file"; return 1;
+    }
+    magic="$(od -An -tx1 -N8 "$revoked" | tr -d ' \n')" || return 1
+    if [[ "$magic" == 5353484b524c0a00 ]]; then
+        # Any error, including an invalid KRL, prevents an access claim.
+        ssh-keygen -Q -f "$revoked" "$file" >/dev/null 2>&1
+    else
+        [[ -s "$revoked" ]] || return 0
+        fingerprints="$(ssh-keygen -l -E sha256 -f "$revoked" 2>/dev/null)" || return 1
+        ! awk -v fingerprint="$fingerprint" '$2 == fingerprint {found=1}
+            END {exit !found}' <<< "$fingerprints"
+    fi
 }
 
 # Validate every line and require at least one usable administrative key.
 # ssh-keygen alone ignores unknown options and can skip invalid file lines.
+# Optional second argument is the effective sshd -T policy for one context.
 ssh_validate_key_file() {
-    local file="$1" line count=0 usable=0 temporary status now
+    local file="$1" config="${2:-}" line count=0 usable=0 temporary status now
+    local metadata type blob identity bits fingerprint seen=$'\n'
     [[ -f "$file" && ! -L "$file" && -s "$file" ]] ||
         { error "SSH public key file is missing or unsafe"; return 1; }
+    # Bash read discards NUL bytes. Inspect the original bytes first.
+    if ! cmp -s "$file" <(LC_ALL=C tr -d '\000' < "$file"); then
+        error "SSH public key file contains NUL bytes"; return 1
+    fi
     temporary="$(mktemp)" || return 1
     chmod 600 "$temporary" || { rm -f "$temporary"; return 1; }
     now="$(date +%s)" || { rm -f "$temporary"; return 1; }
     [[ "$now" =~ ^[0-9]+$ ]] || { rm -f "$temporary"; return 1; }
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
-        status="$(ssh_key_options_status "$line" "$now")" || {
+        metadata="$(ssh_key_options_status "$line" "$now" --metadata)" || {
             rm -f "$temporary"
-            error "SSH public key file contains unknown or malformed key options"
+            error "SSH public key file contains unknown or malformed key options; expiry-time needs explicit Z or UTC"
             return 1
         }
+        read -r status type blob <<< "$metadata"
         printf '%s\n' "$line" > "$temporary"
-        if ! ssh-keygen -l -f "$temporary" >/dev/null 2>&1; then
+        if ! identity="$(ssh-keygen -l -E sha256 -f "$temporary" 2>/dev/null)"; then
             rm -f "$temporary"
             error "SSH public key file contains an invalid key"
             return 1
         fi
+        read -r bits fingerprint _ <<< "$identity"
         count=$((count + 1))
+        # The first cryptographic identity wins, regardless of its options.
+        # This also refuses ambiguous duplicates that sshd could skip.
+        if [[ "$seen" == *$'\n'"$fingerprint"$'\n'* ]]; then
+            continue
+        fi
+        seen+="$fingerprint"$'\n'
+        if [[ "$status" == 1 && -n "$config" ]]; then
+            # ssh-keygen -Q requires a bare key, without authorized_keys options.
+            # Use the same parser's key fields, never text from quoted options.
+            printf '%s %s\n' "$type" "$blob" > "$temporary"
+            if ! ssh_key_policy_allows "$temporary" "$type" "$bits" "$fingerprint" "$config"; then
+                status=0
+            fi
+        fi
         usable=$((usable + status))
     done < "$file"
     rm -f "$temporary"
@@ -338,7 +405,7 @@ ssh_validate_root_keys() {
     ssh_safe_root_path /root &&
         ssh_safe_root_path /root/.ssh &&
         ssh_safe_root_path /root/.ssh/authorized_keys &&
-        ssh_validate_key_file /root/.ssh/authorized_keys
+        ssh_validate_key_file /root/.ssh/authorized_keys "${1:-}"
 }
 
 ssh_check_root_account() {
@@ -408,18 +475,27 @@ ssh_check_root_access() {
                     local_address=127.0.0.1
                 fi ;;
         esac
-        ssh_check_root_policy "$client" "$local_address" "$port" || return 1
+        ssh_check_root_policy "$client" "$local_address" "$port" "${1:-}" || return 1
     done <<< "$endpoints"
 }
 
 ssh_check_root_policy() {
-    local client="$1" server="$2" server_port="$3" config context
-    context="user=root,host=$client,addr=$client,laddr=$server,lport=$server_port"
+    local client="$1" server="$2" server_port="$3" config context host
+    host="$(ssh_client_hostname "$client")" || return 1
+    context="user=root,host=$host,addr=$client,laddr=$server,lport=$server_port"
     config="$(sshd -T -C "$context")" || { error "Cannot check root SSH policy"; return 1; }
     if ! grep -qx 'pubkeyauthentication yes' <<< "$config" ||
        ! grep -Eq '^permitrootlogin (yes|prohibit-password|without-password)$' <<< "$config" ||
        ! grep -Eq '^authorizedkeysfile (.* )?(/root/\.ssh/authorized_keys|\.ssh/authorized_keys|%h/\.ssh/authorized_keys)( |$)' <<< "$config"; then
         error "SSH policy does not permit the root authorized_keys path"
+        return 1
+    fi
+    if [[ "${4:-}" == --hardened ]] &&
+       { ! grep -qx 'passwordauthentication no' <<< "$config" ||
+         ! grep -qx 'kbdinteractiveauthentication no' <<< "$config" ||
+         ! grep -qx 'usepam yes' <<< "$config" ||
+         ! grep -Eq '^permitrootlogin (prohibit-password|without-password)$' <<< "$config"; }; then
+        error "SSH target context does not enforce hardened root key-only policy"
         return 1
     fi
     if grep -Eq '^(allowusers|denyusers|allowgroups|denygroups) ' <<< "$config"; then
@@ -435,7 +511,45 @@ ssh_check_root_policy() {
        grep -Evq '^authenticationmethods (any|publickey)$'; then
         error "SSH requires authentication beyond a single public key"; return 1
     fi
-    ssh_check_root_account "$(awk '$1 == "usepam" {print $2}' <<< "$config")"
+    if ! grep -qx 'forcecommand none' <<< "$config"; then
+        error "SSH ForceCommand prevents a general administrative access claim"; return 1
+    fi
+    ssh_check_root_account "$(awk '$1 == "usepam" {print $2}' <<< "$config")" &&
+        ssh_validate_root_keys "$config"
+}
+
+# UseDNS is global. With DNS enabled, require an unambiguous reverse result
+# and a forward address that equals the client. Refuse uncertain NSS results.
+ssh_client_hostname() {
+    local client="$1" config dns reverse address host extra forward
+    ssh_valid_ipv4 "$client" || ssh_valid_ipv6 "$client" || {
+        error "Cannot establish numeric SSH client address"; return 1;
+    }
+    config="$(ssh_global_config)" || return 1
+    dns="$(awk '$1 == "usedns" {print $2}' <<< "$config")"
+    case "$dns" in
+        no) printf '%s\n' "$client"; return 0 ;;
+        yes) ;;
+        *) error "Cannot establish SSH UseDNS policy"; return 1 ;;
+    esac
+    reverse="$(getent hosts "$client")" || {
+        error "Cannot establish SSH client hostname with UseDNS yes"; return 1;
+    }
+    [[ "$reverse" != *$'\n'* ]] || {
+        error "Cannot establish unambiguous SSH client hostname"; return 1;
+    }
+    read -r address host extra <<< "$reverse"
+    if [[ "$address" != "$client" || ! "$host" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ||
+          ! "$host" =~ [a-zA-Z] ]]; then
+        error "Cannot establish unambiguous SSH client hostname"; return 1
+    fi
+    forward="$(getent ahosts "$host")" || {
+        error "Cannot confirm SSH client hostname forward address"; return 1;
+    }
+    awk -v client="$client" '$1 == client {found=1} END {exit !found}' <<< "$forward" || {
+        error "SSH client hostname lacks a confirmed forward address"; return 1;
+    }
+    printf '%s\n' "$host" | LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
 
 # Verify each configured TCP port. Callers bound retries, not this function.

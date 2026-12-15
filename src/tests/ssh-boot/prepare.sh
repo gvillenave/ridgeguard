@@ -4,6 +4,7 @@ set -euo pipefail
 
 mode="$1"
 port="$2"
+scenario="${3:-success}"
 mkdir -p /root/.ssh /keys
 chmod 700 /root/.ssh
 ssh-keygen -q -t ed25519 -N '' -f /keys/id_ed25519
@@ -17,9 +18,12 @@ systemctl stop ssh.service ssh.socket
 systemctl disable ssh.service ssh.socket
 if [[ "$mode" == socket ]]; then
     systemctl enable --now ssh.socket
+    # Keep inherited descriptors open across later generator reloads.
+    systemctl start ssh.service
 else
     # Deliberately leave the service disabled to test boot-persistence repair.
     systemctl start ssh.service
+    if [[ "$scenario" == collision ]]; then systemctl enable ssh.service; fi
 fi
 if [[ "$mode" == socket ]]; then
     # An explicit ListenAddress port overrides the otherwise unused Port 22.
@@ -32,8 +36,39 @@ fi
 cd /opt/ridgeguard
 bash modules/02-ssh-key-setup.sh
 bash modules/03-ssh-hardening.sh
+# Model an existing server with its old SSH port allowed.
+ufw allow 22/tcp
 bash modules/04-ufw-setup.sh
 bash modules/06-fail2ban.sh
+if [[ "$scenario" == collision ]]; then
+    # Keep an unrelated process on the candidate port through the failed start.
+    ufw allow 22/tcp
+    systemd-run --unit=ridgeguard-collision /usr/bin/python3 -c \
+        'import socket,time; s=socket.socket(); s.bind(("0.0.0.0",int(__import__("sys").argv[1]))); s.listen(); time.sleep(3600)' "$port"
+    for ((attempt=0; attempt<50; attempt++)); do
+        if ss -H -ltn | grep -q ":$port "; then break; fi
+        sleep 0.1
+    done
+    ss -H -ltn | grep -q ":$port "
+    before_service="$(systemctl is-enabled ssh.service || true)"
+    before_socket="$(systemctl is-enabled ssh.socket || true)"
+    before_service_active="$(systemctl is-active ssh.service || true)"
+    before_socket_active="$(systemctl is-active ssh.socket || true)"
+    if bash modules/10-ssh-restart.sh > /tmp/activation.log 2>&1; then
+        cat /tmp/activation.log
+        echo "FAIL: SSH activation accepted a port collision" >&2
+        exit 1
+    fi
+    cat /tmp/activation.log
+    grep -q 'Prior SSH listeners restored' /tmp/activation.log
+    [[ "$(systemctl is-enabled ssh.service || true)" == "$before_service" ]]
+    [[ "$(systemctl is-enabled ssh.socket || true)" == "$before_socket" ]]
+    [[ "$(systemctl is-active ssh.service || true)" == "$before_service_active" ]]
+    [[ "$(systemctl is-active ssh.socket || true)" == "$before_socket_active" ]]
+    systemctl is-active --quiet ridgeguard-collision.service
+    ss -H -ltnp | grep ":$port " | grep -q python3
+    exit 0
+fi
 bash modules/10-ssh-restart.sh
 bash modules/11-docker-user.sh
 source lib/common.sh

@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../lib/common.sh"
 source "$SCRIPT_DIR/../lib/ssh.sh"
+source "$SCRIPT_DIR/../lib/firewall.sh"
 
 require_root
 DOCKER_UID="$(id -u "$DOCKER_USER" 2>/dev/null || echo "")"
@@ -14,14 +15,6 @@ failures=0
 fail() {
     echo -e "  $FAIL $*"
     failures=$((failures + 1))
-}
-
-ufw_allows_port() {
-    awk -v port="$1/tcp" '
-        $1 == port && (($2 == "ALLOW" && $3 != "OUT") ||
-            ($2 == "(v6)" && $3 == "ALLOW" && $4 != "OUT")) { allowed = 1 }
-        END { exit !allowed }
-    ' <<< "$UFW_STATUS"
 }
 
 echo ""
@@ -80,21 +73,23 @@ else
 fi
 
 # SSH hardening
-SSH_CLIENT_ADDR="${SSH_CONNECTION:-127.0.0.1}"
-SSH_CLIENT_ADDR="${SSH_CLIENT_ADDR%% *}"
-SSH_EFFECTIVE="$(sshd -T -C "user=root,host=localhost,addr=${SSH_CLIENT_ADDR:-127.0.0.1}" 2>/dev/null || true)"
-if grep -qx 'passwordauthentication no' <<< "$SSH_EFFECTIVE" && \
-   grep -qx 'kbdinteractiveauthentication no' <<< "$SSH_EFFECTIVE" && \
-   grep -qx 'pubkeyauthentication yes' <<< "$SSH_EFFECTIVE" && \
-   grep -qx 'usepam yes' <<< "$SSH_EFFECTIVE" && \
-   grep -qxE 'permitrootlogin (prohibit-password|without-password)' <<< "$SSH_EFFECTIVE"; then
+SSH_HARDENED=0
+if ssh_check_root_access --hardened; then
+    SSH_HARDENED=1
     echo -e "  $PASS SSH key-only root policy with PAM"
 else
     fail "SSH key-only root policy with PAM is not effective"
 fi
 
 # UFW
-UFW_STATUS="$(ufw status 2>/dev/null || true)"
+UFW_STATUS="$(LC_ALL=C ufw status 2>/dev/null || true)"
+UFW_ADDED_OK=0
+UFW_ADDED=""
+# Read by ufw_allows_port in firewall.sh.
+# shellcheck disable=SC2034
+if UFW_ADDED="$(LC_ALL=C ufw show added 2>/dev/null)"; then
+    UFW_ADDED_OK=1
+fi
 if grep -qx "Status: active" <<< "$UFW_STATUS"; then
     echo -e "  $PASS UFW active"
 else
@@ -181,9 +176,7 @@ if [[ "${COOLIFY_PREP:-0}" == "1" ]]; then
             fail "UFW port $port not open (Coolify)"
         fi
     done
-    if grep -qxE 'permitrootlogin (prohibit-password|without-password)' <<< "$SSH_EFFECTIVE" && \
-       grep -qx 'pubkeyauthentication yes' <<< "$SSH_EFFECTIVE" && \
-        ssh_check_root_access; then
+    if [[ "$SSH_HARDENED" == 1 ]]; then
         echo -e "  $PASS Root SSH key configuration (Coolify; login not tested)"
     else
         fail "Root SSH key configuration incomplete (Coolify)"

@@ -62,6 +62,8 @@ Internet
 - Password authentication disabled globally, including sshd_config.d drop-ins
 - PAM enabled for account and session controls; password and keyboard-interactive authentication disabled
 - Public key authentication enforced
+- Candidate keys checked against effective algorithm, RSA-size, and revocation policy
+- Duplicate identities, binary key data, forced commands, and ambiguous expiry or hostname context cannot produce an administrative-access claim
 - Configuration validated with `sshd -t` before applying; auto-rollback on failure
 - Backups created before modification
 
@@ -69,6 +71,7 @@ Internet
 - Default deny incoming, allow outgoing
 - Only ports 22, 80, 443 exposed
 - SSH allowed first to prevent lockout
+- Saved inbound SSH deny/reject conflicts stop setup without changes, including while UFW is inactive
 - Docker-specific UFW rules prevent containers from bypassing the firewall
 - DOCKER-USER chain blocks unsolicited inbound to container networks
 - Rate-limited logging for blocked Docker traffic

@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../lib/common.sh"
 source "$SCRIPT_DIR/../lib/ssh.sh"
+source "$SCRIPT_DIR/../lib/firewall.sh"
 
 require_root
 
@@ -25,9 +26,11 @@ if ! command_exists ufw; then
     apt_install ufw
 fi
 
+ufw_check_ssh_conflicts "$SSH_PORTS" || exit 1
+
 # Allow all configured, current-session, and socket ports before default deny.
 while IFS= read -r port; do
-    info "Allowing port ${port}/tcp (SSH) - must be first!"
+    info "Allowing port ${port}/tcp (SSH)..."
     ufw allow "${port}/tcp"
 done <<< "$SSH_PORTS"
 

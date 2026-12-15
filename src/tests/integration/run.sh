@@ -118,6 +118,10 @@ run_fail2ban_config_test() (
     systemctl() {
         if [[ "$1" == show && "$2" == ssh.socket ]]; then
             echo not-found
+        elif [[ "$1" == enable || "$1" == restart ]] && [[ "$2" == fail2ban ]]; then
+            # The boot suite checks the real service. Do not suppress failures
+            # in the module's configuration writes.
+            return 0
         else
             command systemctl "$@"
         fi
@@ -134,12 +138,7 @@ if run_fail2ban_config_test 2>&1; then
         fail "06-fail2ban" "jail.local not created correctly"
     fi
 else
-    # fail2ban service may not start in container, but config should be written
-    if [[ -f /etc/fail2ban/jail.local ]]; then
-        pass "06-fail2ban (config written, service skipped in container)"
-    else
-        fail "06-fail2ban" "script failed and no config written"
-    fi
+    fail "06-fail2ban" "module failed; configuration checks did not pass"
 fi
 
 # --- Module 07: Sysctl hardening ---

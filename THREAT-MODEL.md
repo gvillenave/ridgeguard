@@ -150,6 +150,11 @@ Setup validates key data and authorization options. It requires a usable
 administrative key, checks root path ownership, and repairs ordinary key file
 permissions. It does not remove per-key restrictions or clear account expiry.
 Unresolved restrictions stop access-sensitive steps.
+The first occurrence of a key identity controls its eligibility. A later
+unrestricted duplicate cannot override a forced command. Candidate keys must
+satisfy the effective algorithm, minimum RSA size, and revocation policy.
+Binary key files are rejected. Key expiry requires an explicit UTC suffix;
+the caller's timezone does not establish the daemon's timezone.
 
 ### Module 03 — SSH Hardening
 
@@ -167,6 +172,9 @@ SSH permits key authentication for root. Password and keyboard-interactive authe
 
 Setup checks root access prerequisites before activation. Invalid configuration
 or an unresolved root access blocker restores all edited SSH files.
+With DNS enabled, checks use a forward-confirmed client hostname. Uncertain
+resolution stops setup. A server-side forced command also prevents a general
+administrative access claim.
 
 A stolen private key authorized for root still grants immediate root access. The impact is critical; the overall risk is high.
 
@@ -177,6 +185,10 @@ A stolen private key authorized for root still grants immediate root access. The
 UFW permits effective SSH listener ports, the current connection port, and
 active SSH socket ports before it applies default-deny input.
 Port discovery and root access checks must succeed before firewall changes.
+Saved deny/reject rules are checked even while UFW is inactive. Overlapping or
+ambiguous restrictions require manual review; setup does not bypass them.
+Verification does not treat a later allow as proof that an earlier deny has
+no effect. These checks do not evaluate custom iptables/nftables rules.
 
 **Finding: LOW — No rate limiting at the firewall level**
 
@@ -224,6 +236,7 @@ Current watches cover identity files, SSH config, and sudo. Missing:
 Setup checks root access before it changes SSH units. It preserves socket
 activation where configured, regenerates socket settings, enables a boot
 entrypoint, and checks that configured ports listen.
+Failed replacement activation restores the working listener and returns failure.
 These checks do not prove access from every client or route.
 
 ### Module 11 — Docker User
@@ -442,6 +455,9 @@ The test suite validates many security controls:
 
 SSH regressions use fresh connections and test invalid keys, account expiry,
 socket and service startup, custom listener ports, UFW, and fail2ban.
+Negative fixtures cover key revocation, algorithm and RSA-size policy,
+duplicate-key ordering, hostname-based restrictions, binary input, timezone
+ambiguity, firewall conflicts, and failed activation recovery.
 The boot suite checks access before and after a full systemd shutdown/start
 cycle. Containers share a kernel; this does not replace a full VM reboot test.
 Both SSH regression suites run in CI. Verification returns failure for failed

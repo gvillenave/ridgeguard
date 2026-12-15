@@ -15,7 +15,7 @@ setup() {
     SERVICE_INSTALLED=ssh.service
     LISTENS='[::]:22 (Stream) 0.0.0.0:2222 (Stream)'
     export CONFIG SOCKET_ACTIVE SOCKET_ENABLED SOCKET_INSTALLED SERVICE_INSTALLED SERVICE_ACTIVE LISTENS
-    sshd() { printf '%s\n' "$CONFIG"; }
+    sshd() { printf '%s\nusedns no\n' "$CONFIG"; }
     systemctl() {
         printf '%s\n' "$*" >> "$TEST_TMP/systemctl"
         case "$1" in
@@ -178,6 +178,7 @@ teardown() {
 
 make_key() {
     ssh-keygen -q -t ed25519 -N '' -f "$TEST_TMP/key"
+    ssh-keygen -q -t ed25519 -N '' -f "$TEST_TMP/other"
 }
 
 @test "key validation accepts options comments and multiple real keys" {
@@ -186,7 +187,7 @@ make_key() {
         echo '# administrator'
         printf 'command="echo safe command",no-port-forwarding '
         cat "$TEST_TMP/key.pub"
-        cat "$TEST_TMP/key.pub"
+        cat "$TEST_TMP/other.pub"
     } > "$TEST_TMP/authorized_keys"
     run ssh_validate_key_file "$TEST_TMP/authorized_keys"
     [ "$status" -eq 0 ]
@@ -208,7 +209,7 @@ make_key() {
         {
             printf '%s ' "$options"
             cat "$TEST_TMP/key.pub"
-            cat "$TEST_TMP/key.pub"
+            cat "$TEST_TMP/other.pub"
         } > "$TEST_TMP/authorized_keys"
         run ssh_validate_key_file "$TEST_TMP/authorized_keys"
         [ "$status" -eq 0 ]
@@ -297,7 +298,7 @@ make_key() {
     run ssh_validate_key_file "$TEST_TMP/authorized_keys"
     [ "$status" -ne 0 ]
     [[ "$output" == *"needs an unexpired administrative key"* ]]
-    cat "$TEST_TMP/key.pub" >> "$TEST_TMP/authorized_keys"
+    cat "$TEST_TMP/other.pub" >> "$TEST_TMP/authorized_keys"
     run ssh_validate_key_file "$TEST_TMP/authorized_keys"
     [ "$status" -eq 0 ]
 }
@@ -316,7 +317,7 @@ make_key() {
         [[ "$output" == *"needs an unexpired administrative key"* ]]
         [[ "$output" != *SECRET* ]]
         cp "$TEST_TMP/authorized_keys" "$TEST_TMP/original"
-        cat "$TEST_TMP/key.pub" >> "$TEST_TMP/authorized_keys"
+        cat "$TEST_TMP/other.pub" >> "$TEST_TMP/authorized_keys"
         cp "$TEST_TMP/authorized_keys" "$TEST_TMP/mixed"
         run ssh_validate_key_file "$TEST_TMP/authorized_keys"
         [ "$status" -eq 0 ]
@@ -332,7 +333,7 @@ make_key() {
     } > "$TEST_TMP/authorized_keys"
     run ssh_validate_key_file "$TEST_TMP/authorized_keys"
     [ "$status" -ne 0 ]
-    cat "$TEST_TMP/key.pub" >> "$TEST_TMP/authorized_keys"
+    cat "$TEST_TMP/other.pub" >> "$TEST_TMP/authorized_keys"
     cp "$TEST_TMP/authorized_keys" "$TEST_TMP/original"
     run ssh_validate_key_file "$TEST_TMP/authorized_keys"
     [ "$status" -eq 0 ]
@@ -363,12 +364,14 @@ make_key() {
     done
 }
 
-@test "expiry handles UTC local time all documented widths and boundary" {
-    local utc local_epoch seconds
+@test "expiry rejects caller timezone dates and accepts explicit UTC widths and boundary" {
+    local utc seconds zone
     utc="$(TZ=EST5 ssh_key_expiry_epoch 20300102Z)"
-    local_epoch="$(TZ=EST5 ssh_key_expiry_epoch 20300102)"
     [ "$utc" = 1893542400 ]
-    [ "$((local_epoch - utc))" -eq 18000 ]
+    for zone in UTC EST5 GMT-14; do
+        run env TZ="$zone" bash -c 'source "$1/lib/common.sh"; source "$1/lib/ssh.sh"; ssh_key_expiry_epoch 20300102' _ "$PROJECT_DIR"
+        [ "$status" -ne 0 ]
+    done
     [ "$(TZ=EST5 ssh_key_expiry_epoch 203001020000Z)" = "$utc" ]
     [ "$(TZ=EST5 ssh_key_expiry_epoch 20300102000000Z)" = "$utc" ]
     [ "$(TZ=EST5 ssh_key_expiry_epoch 20300102UTC)" = "$utc" ]
@@ -467,7 +470,7 @@ make_key() {
 @test "root policy blockers remain unchanged" {
     ssh_validate_root_keys() { return 0; }
     ssh_check_root_account() { return 0; }
-    CONFIG=$'port 22\nlistenaddress 0.0.0.0:22\npubkeyauthentication yes\npermitrootlogin prohibit-password\nauthorizedkeysfile .ssh/authorized_keys\nusepam yes\nauthenticationmethods any'
+    CONFIG=$'port 22\nlistenaddress 0.0.0.0:22\npubkeyauthentication yes\npermitrootlogin prohibit-password\nauthorizedkeysfile .ssh/authorized_keys\nusepam yes\nauthenticationmethods any\nforcecommand none'
     run ssh_check_root_access
     [ "$status" -eq 0 ]
     CONFIG+=$'\nallowusers deploy'
@@ -478,10 +481,10 @@ make_key() {
 mock_root_policy_contexts() {
     ssh_validate_root_keys() { return 0; }
     ssh_check_root_account() { return 0; }
-    POLICY=$'pubkeyauthentication yes\npermitrootlogin prohibit-password\nauthorizedkeysfile .ssh/authorized_keys\nusepam yes\nauthenticationmethods any'
+    POLICY=$'pubkeyauthentication yes\npermitrootlogin prohibit-password\nauthorizedkeysfile .ssh/authorized_keys\nusepam yes\nauthenticationmethods any\nforcecommand none'
     sshd() {
-        if [[ "$*" != *' -C '* ]]; then
-            printf '%s\n' "$CONFIG"
+        if [[ "${3:-}" == 'user=root,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22' ]]; then
+            printf '%s\nusedns no\n' "$CONFIG"
         else
             printf '%s\n' "$3" >> "$TEST_TMP/contexts"
             printf '%s\n' "$POLICY"
@@ -524,6 +527,64 @@ mock_root_policy_contexts() {
     grep -q 'lport=3333' "$TEST_TMP/contexts"
 }
 
+@test "Match LocalPort metadata uses a complete neutral context and target policy still controls access" {
+    mock_root_policy_contexts
+    CONFIG='listenaddress 127.0.0.1:2222'
+    sshd() {
+        # Model sshd's required connection fields with Match LocalPort present.
+        if [[ "$*" != *' -C '* || "$3" != *laddr=* || "$3" != *lport=* ]]; then
+            echo 'lport not in connection test specification' >&2
+            return 1
+        fi
+        if [[ "$3" == 'user=root,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22' ]]; then
+            printf '%s\nusedns no\n' "$CONFIG"
+            printf '%s\n' "$3" >> "$TEST_TMP/global-contexts"
+        else
+            printf '%s\n' "$POLICY"
+            if [[ "$3" == *lport=3333 ]]; then
+                echo 'denyusers root'
+            fi
+        fi
+    }
+    run ssh_check_root_access
+    [ "$status" -eq 0 ]
+    [ "$(wc -l < "$TEST_TMP/global-contexts")" -ge 2 ]
+    CONFIG+=$'\nlistenaddress 127.0.0.1:3333'
+    run ssh_check_root_access
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"SSH user/group restrictions need review"* ]]
+    [[ "$output" != *"lport not in connection"* ]]
+}
+
+@test "normal root policy permits yes while hardened mode requires key-only settings" {
+    mock_root_policy_contexts
+    CONFIG='listenaddress 127.0.0.1:2222'
+    POLICY="${POLICY/prohibit-password/yes}"
+    POLICY+=$'\npasswordauthentication yes\nkbdinteractiveauthentication yes'
+    run ssh_check_root_access
+    [ "$status" -eq 0 ]
+    run ssh_check_root_access --hardened
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"hardened root key-only policy"* ]]
+    POLICY="${POLICY/permitrootlogin yes/permitrootlogin prohibit-password}"
+    POLICY="${POLICY/passwordauthentication yes/passwordauthentication no}"
+    POLICY="${POLICY/kbdinteractiveauthentication yes/kbdinteractiveauthentication no}"
+    run ssh_check_root_access --hardened
+    [ "$status" -eq 0 ]
+    local setting
+    for setting in 'passwordauthentication no' 'kbdinteractiveauthentication no' \
+        'usepam yes' 'permitrootlogin prohibit-password'; do
+        local saved="$POLICY"
+        POLICY="${POLICY/"$setting"/}"
+        run ssh_check_root_access --hardened
+        [ "$status" -ne 0 ]
+        POLICY="$saved"
+    done
+    POLICY="${POLICY/prohibit-password/without-password}"
+    run ssh_check_root_access --hardened
+    [ "$status" -eq 0 ]
+}
+
 @test "root access uses explicit IPv6 local addresses and preserves actual client" {
     mock_root_policy_contexts
     SSH_CONNECTION='2001:db8::10 50000 2001:db8::20 22'
@@ -560,11 +621,246 @@ mock_root_policy_contexts() {
     [ "$status" -eq 0 ]
 }
 
+key_policy() {
+    KEY_POLICY=$'pubkeyacceptedalgorithms ssh-ed25519,rsa-sha2-512,rsa-sha2-256\nrequiredrsasize 1024\nrevokedkeys none'
+}
+
+@test "effective algorithms reject excluded Ed25519 and allow a distinct compatible key" {
+    make_key
+    key_policy
+    KEY_POLICY="${KEY_POLICY/ssh-ed25519,/}"
+    run ssh_validate_key_file "$TEST_TMP/key.pub" "$KEY_POLICY"
+    [ "$status" -ne 0 ]
+    ssh-keygen -q -t rsa -b 2048 -N '' -f "$TEST_TMP/rsa"
+    cat "$TEST_TMP/key.pub" "$TEST_TMP/rsa.pub" > "$TEST_TMP/authorized_keys"
+    run ssh_validate_key_file "$TEST_TMP/authorized_keys" "$KEY_POLICY"
+    [ "$status" -eq 0 ]
+    KEY_POLICY="${KEY_POLICY/rsa-sha2-512,rsa-sha2-256/ssh-rsa}"
+    run ssh_validate_key_file "$TEST_TMP/rsa.pub" "$KEY_POLICY"
+    [ "$status" -eq 0 ]
+}
+
+@test "effective RSA size and algorithm constraints must hold for the same key" {
+    make_key
+    key_policy
+    ssh-keygen -q -t rsa -b 2048 -N '' -f "$TEST_TMP/rsa"
+    KEY_POLICY="${KEY_POLICY/1024/3072}"
+    run ssh_validate_key_file "$TEST_TMP/rsa.pub" "$KEY_POLICY"
+    [ "$status" -ne 0 ]
+    cat "$TEST_TMP/rsa.pub" "$TEST_TMP/key.pub" > "$TEST_TMP/authorized_keys"
+    run ssh_validate_key_file "$TEST_TMP/authorized_keys" "$KEY_POLICY"
+    [ "$status" -eq 0 ]
+    KEY_POLICY="${KEY_POLICY/ssh-ed25519,/}"
+    run ssh_validate_key_file "$TEST_TMP/authorized_keys" "$KEY_POLICY"
+    [ "$status" -ne 0 ]
+    ssh-keygen -q -t rsa -b 3072 -N '' -f "$TEST_TMP/large"
+    cat "$TEST_TMP/large.pub" >> "$TEST_TMP/authorized_keys"
+    run ssh_validate_key_file "$TEST_TMP/authorized_keys" "$KEY_POLICY"
+    [ "$status" -eq 0 ]
+}
+
+@test "effective plain and KRL revocations reject only revoked candidate keys" {
+    make_key
+    key_policy
+    local format
+    for format in plain krl; do
+        if [[ "$format" == plain ]]; then
+            cp "$TEST_TMP/key.pub" "$TEST_TMP/revoked"
+        else
+            rm "$TEST_TMP/revoked"
+            ssh-keygen -q -k -f "$TEST_TMP/revoked" "$TEST_TMP/key.pub"
+        fi
+        local policy="${KEY_POLICY%none}$TEST_TMP/revoked"
+        run ssh_validate_key_file "$TEST_TMP/key.pub" "$policy"
+        [ "$status" -ne 0 ]
+        cat "$TEST_TMP/key.pub" "$TEST_TMP/other.pub" > "$TEST_TMP/authorized_keys"
+        run ssh_validate_key_file "$TEST_TMP/authorized_keys" "$policy"
+        [ "$status" -eq 0 ]
+    done
+    run ssh_validate_key_file "$TEST_TMP/key.pub" "${KEY_POLICY%none}$TEST_TMP/missing"
+    [ "$status" -ne 0 ]
+    printf 'SSHKRL\n\000invalid' > "$TEST_TMP/revoked"
+    run ssh_validate_key_file "$TEST_TMP/key.pub" "${KEY_POLICY%none}$TEST_TMP/revoked"
+    [ "$status" -ne 0 ]
+}
+
+@test "first key identity controls access despite later unrestricted duplicates" {
+    make_key
+    local options
+    for options in 'command="false"' 'from="192.0.2.1"' 'expiry-time="20000101Z"'; do
+        {
+            printf '%s ' "$options"
+            cat "$TEST_TMP/key.pub"
+            cat "$TEST_TMP/key.pub"
+        } > "$TEST_TMP/authorized_keys"
+        run ssh_validate_key_file "$TEST_TMP/authorized_keys"
+        [ "$status" -ne 0 ]
+        cat "$TEST_TMP/other.pub" >> "$TEST_TMP/authorized_keys"
+        run ssh_validate_key_file "$TEST_TMP/authorized_keys"
+        [ "$status" -eq 0 ]
+    done
+    {
+        cat "$TEST_TMP/key.pub"
+        printf 'command="false" '
+        cat "$TEST_TMP/key.pub"
+    } > "$TEST_TMP/authorized_keys"
+    run ssh_validate_key_file "$TEST_TMP/authorized_keys"
+    [ "$status" -eq 0 ]
+}
+
+@test "KRL checks bare keys from the option parser and preserves UTC expiry eligibility" {
+    make_key
+    key_policy
+    ssh-keygen -q -k -f "$TEST_TMP/revoked" "$TEST_TMP/other.pub"
+    local policy="${KEY_POLICY%none}$TEST_TMP/revoked"
+    {
+        printf 'expiry-time="20990101Z",environment="APP_MODE=safe mode" '
+        cat "$TEST_TMP/key.pub"
+    } > "$TEST_TMP/authorized_keys"
+    run ssh_validate_key_file "$TEST_TMP/authorized_keys" "$policy"
+    [ "$status" -eq 0 ]
+    {
+        printf 'expiry-time="20990101Z",environment="APP_MODE=safe mode" '
+        cat "$TEST_TMP/other.pub"
+    } > "$TEST_TMP/authorized_keys"
+    run ssh_validate_key_file "$TEST_TMP/authorized_keys" "$policy"
+    [ "$status" -ne 0 ]
+}
+
+@test "key validation rejects original NUL bytes before Bash can discard them" {
+    make_key
+    {
+        printf '\000'
+        cat "$TEST_TMP/key.pub"
+    } > "$TEST_TMP/authorized_keys"
+    cp "$TEST_TMP/authorized_keys" "$TEST_TMP/original"
+    run ssh_validate_key_file "$TEST_TMP/authorized_keys"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"NUL bytes"* ]]
+    cmp "$TEST_TMP/original" "$TEST_TMP/authorized_keys"
+    {
+        printf 'ssh-ed25519 AAA\000'
+        cut -d ' ' -f 2- "$TEST_TMP/key.pub"
+    } > "$TEST_TMP/authorized_keys"
+    run ssh_validate_key_file "$TEST_TMP/authorized_keys"
+    [ "$status" -ne 0 ]
+}
+
+@test "unsuffixed expiry refuses caller TZ without any file change" {
+    make_key
+    {
+        printf 'expiry-time="20990101" '
+        cat "$TEST_TMP/key.pub"
+        cat "$TEST_TMP/other.pub"
+    } > "$TEST_TMP/authorized_keys"
+    cp "$TEST_TMP/authorized_keys" "$TEST_TMP/original"
+    local zone
+    for zone in UTC EST5 GMT-14; do
+        TZ="$zone" run ssh_validate_key_file "$TEST_TMP/authorized_keys"
+        [ "$status" -ne 0 ]
+        [[ "$output" == *"explicit Z or UTC"* ]]
+        cmp "$TEST_TMP/original" "$TEST_TMP/authorized_keys"
+    done
+}
+
+@test "root policy applies effective key policy in every listener context" {
+    make_key
+    mock_root_policy_contexts
+    key_policy
+    POLICY+=$'\n'"$KEY_POLICY"
+    ssh_validate_root_keys() { ssh_validate_key_file "$TEST_TMP/key.pub" "${1:-}"; }
+    CONFIG=$'listenaddress 127.0.0.1:2222\nlistenaddress 127.0.0.1:3333'
+    sshd() {
+        if [[ "${3:-}" == 'user=root,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22' ]]; then
+            printf '%s\nusedns no\n' "$CONFIG"
+        else
+            printf '%s\n' "$3" >> "$TEST_TMP/contexts"
+            if [[ "$3" == *lport=3333 ]]; then
+                printf '%s\n' "${POLICY/ssh-ed25519,/}"
+            else
+                printf '%s\n' "$POLICY"
+            fi
+        fi
+    }
+    run ssh_check_root_access
+    [ "$status" -ne 0 ]
+    grep -q lport=2222 "$TEST_TMP/contexts"
+    grep -q lport=3333 "$TEST_TMP/contexts"
+}
+
+@test "UseDNS yes uses a forward confirmed lowercase hostname for Match Host" {
+    mock_root_policy_contexts
+    sshd() {
+        if [[ "${3:-}" == 'user=root,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22' ]]; then
+            printf 'usedns %s\n' "$DNS"
+        else
+            printf '%s\n' "$3" >> "$TEST_TMP/contexts"
+            printf '%s\n' "$POLICY"
+            if [[ "$3" == *host=client.example,* ]]; then
+                echo 'denyusers root'
+            fi
+        fi
+    }
+    getent() {
+        case "$*" in
+            'hosts 192.0.2.10') echo '192.0.2.10 Client.Example' ;;
+            'ahosts Client.Example') echo '192.0.2.10 STREAM Client.Example' ;;
+            *) return 1 ;;
+        esac
+    }
+    DNS=yes
+    run ssh_check_root_policy 192.0.2.10 192.0.2.20 2222
+    [ "$status" -ne 0 ]
+    grep -q 'host=client.example,addr=192.0.2.10,' "$TEST_TMP/contexts"
+    DNS=no
+    run ssh_check_root_policy 192.0.2.10 192.0.2.20 2222
+    [ "$status" -eq 0 ]
+    grep -q 'host=192.0.2.10,addr=192.0.2.10,' "$TEST_TMP/contexts"
+}
+
+@test "UseDNS yes refuses absent ambiguous or unconfirmed client hostnames" {
+    sshd() { echo 'usedns yes'; }
+    getent() { return 1; }
+    run ssh_client_hostname 192.0.2.10
+    [ "$status" -ne 0 ]
+    getent() {
+        if [[ "$1" == hosts ]]; then
+            echo '192.0.2.10 client.example'
+        else
+            echo '192.0.2.11 STREAM client.example'
+        fi
+    }
+    run ssh_client_hostname 192.0.2.10
+    [ "$status" -ne 0 ]
+    getent() { printf '192.0.2.10 one.example\n192.0.2.10 two.example\n'; }
+    run ssh_client_hostname 192.0.2.10
+    [ "$status" -ne 0 ]
+}
+
+@test "ForceCommand other than none prevents administrative access" {
+    mock_root_policy_contexts
+    local command
+    for command in false internal-sftp '/usr/local/bin/admin'; do
+        POLICY="${POLICY/forcecommand */forcecommand $command}"
+        run ssh_check_root_policy 192.0.2.10 192.0.2.20 22
+        [ "$status" -ne 0 ]
+        [[ "$output" == *"ForceCommand"* ]]
+    done
+}
+
 run_restart() {
     export PROJECT_DIR
     bash -c '
         source "$PROJECT_DIR/lib/common.sh"
         source "$PROJECT_DIR/lib/ssh.sh"
+        if [[ -f "$PROJECT_DIR/lib/ssh-activation.sh" ]]; then
+            source "$PROJECT_DIR/lib/ssh-activation.sh"
+        fi
+        # Activation recovery has its own tests. Isolate restart order here.
+        ssh_activation_prepare() { :; }
+        ssh_activation_recover() { :; }
+        ssh_activation_discard() { :; }
+        ssh_activation_endpoints_ready() { :; }
         ssh_check_root_access() { return "${ACCESS_STATUS:-0}"; }
         ss() { printf "%s\n" "${SS_OUTPUT:-LISTEN 0 128 0.0.0.0:22 0.0.0.0:*}"; }
         sleep() { :; }

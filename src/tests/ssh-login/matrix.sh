@@ -160,7 +160,7 @@ for option in unknown-option 'expiry-time="20000101Z"' 'command="false"' \
 done
 {
     printf 'expiry-time="20000101Z" '
-    cat /probe/authorized_keys.expected
+    cat "$WRONG_KEY.pub"
     cat /probe/authorized_keys.expected
 } > /root/.ssh/authorized_keys
 cp /root/.ssh/authorized_keys /probe/authorized_keys.mixed
@@ -350,8 +350,18 @@ cmp /probe/shadow.expected /etc/shadow
 echo "PASS: failed validation restores both files and leaves shadow unchanged."
 
 echo "=== account restrictions block hardening without configuration changes ==="
+# Remove invalid directives from the preceding rollback case. A syntax error
+# must not make these account checks pass.
+cp /probe/failure-main.expected "$CONFIG"
+cp /probe/failure-dropin.expected "$DROPIN"
+/usr/sbin/sshd -t
+bash /probe/modules/03-ssh-hardening.sh
+start_sshd
+login "Unexpired account control before expiry tests"
+stop_sshd
 cp /etc/shadow /probe/shadow.unexpired
 cp "$CONFIG" /probe/sshd_config.expiry
+cp "$DROPIN" /probe/dropin.expiry
 for restriction in account password; do
     cp /probe/shadow.unexpired /etc/shadow
     if [[ "$restriction" == account ]]; then
@@ -360,11 +370,19 @@ for restriction in account password; do
         chage -d 0 root
     fi
     cp /etc/shadow /probe/shadow.restricted
-    if bash /probe/modules/03-ssh-hardening.sh; then
+    /usr/sbin/sshd -t
+    if bash /probe/modules/03-ssh-hardening.sh > /probe/account-restriction.out 2>&1; then
         echo "FAIL: $restriction expiry passed root access preflight" >&2
         exit 1
     fi
+    cat /probe/account-restriction.out
+    grep -q 'Root account expiry or password-change policy blocks SSH access' /probe/account-restriction.out
+    if grep -q 'Backed up' /probe/account-restriction.out; then
+        echo "FAIL: account restriction check ran after configuration writes" >&2
+        exit 1
+    fi
     cmp /probe/sshd_config.expiry "$CONFIG"
+    cmp /probe/dropin.expiry "$DROPIN"
     cmp /probe/shadow.restricted /etc/shadow
 done
 cp /probe/shadow.unexpired /etc/shadow
@@ -391,10 +409,12 @@ systemctl() {
 }
 export -f systemctl
 if SSH_CONNECTION='192.0.2.10 50000 192.0.2.20 22' \
-    bash /probe/modules/10-ssh-restart.sh; then
+    bash /probe/modules/10-ssh-restart.sh > /probe/replacement-policy.out 2>&1; then
     echo "FAIL: restart ignored replacement listener restrictions" >&2
     exit 1
 fi
+cat /probe/replacement-policy.out
+grep -q 'SSH user/group restrictions need review' /probe/replacement-policy.out
 [[ ! -e /probe/systemctl.called ]]
 unset -f systemctl
 echo "PASS: target listener policy blocks activation before any unit change."

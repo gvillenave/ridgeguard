@@ -12,10 +12,12 @@ setup() {
     export MOCK_PORTS=$'2222\n2200\n2022\n22222'
     export MOCK_PORT_STATUS=0 MOCK_MISSING_COMMAND=0 MOCK_UFW_FAIL_PORT=""
     export MOCK_ROOT_ACCESS_STATUS=0
+    export MOCK_UFW_ADDED="" MOCK_UFW_INSPECT_FAIL=0
     export COOLIFY_PREP=0
     mkdir -p "$TEST_TMP/modules" "$TEST_TMP/lib" "$TEST_TMP/etc/fail2ban"
     : > "$COMMAND_LOG"
     cp "$project_dir/modules/04-ufw-setup.sh" "$TEST_TMP/modules/"
+    cp "$project_dir/lib/firewall.sh" "$TEST_TMP/lib/"
     sed "s|/etc/fail2ban|$TEST_TMP/etc/fail2ban|g" \
         "$project_dir/modules/06-fail2ban.sh" > "$TEST_TMP/modules/06-fail2ban.sh"
     cat > "$TEST_TMP/lib/common.sh" << 'EOF'
@@ -27,6 +29,10 @@ command_exists() { [[ "$MOCK_MISSING_COMMAND" == 0 ]]; }
 apt_install() { echo "apt_install $*" >> "$COMMAND_LOG"; }
 ufw() {
     echo "ufw $*" >> "$COMMAND_LOG"
+    if [[ "$*" == "show added" ]]; then
+        printf '%s\n' "$MOCK_UFW_ADDED"
+        return "$MOCK_UFW_INSPECT_FAIL"
+    fi
     [[ -z "$MOCK_UFW_FAIL_PORT" || "$*" != "allow $MOCK_UFW_FAIL_PORT/tcp" ]]
 }
 systemctl() { echo "systemctl $*" >> "$COMMAND_LOG"; }
@@ -53,7 +59,7 @@ teardown() {
     run bash "$TEST_TMP/modules/04-ufw-setup.sh"
     [[ "$status" -eq 0 ]]
     local expected
-    expected=$'resolve\ncheck-root-access\nufw allow 2222/tcp\nufw allow 2200/tcp\nufw allow 2022/tcp\nufw allow 22222/tcp\nufw allow 80/tcp\nufw allow 443/tcp\nufw default deny incoming\nufw default allow outgoing\nufw --force enable\nufw status verbose'
+    expected=$'resolve\ncheck-root-access\nufw show added\nufw allow 2222/tcp\nufw allow 2200/tcp\nufw allow 2022/tcp\nufw allow 22222/tcp\nufw allow 80/tcp\nufw allow 443/tcp\nufw default deny incoming\nufw default allow outgoing\nufw --force enable\nufw status verbose'
     [[ "$(cat "$COMMAND_LOG")" == "$expected" ]]
 }
 
@@ -62,7 +68,7 @@ teardown() {
     run bash "$TEST_TMP/modules/04-ufw-setup.sh"
     [[ "$status" -eq 0 ]]
     local expected
-    expected=$'resolve\ncheck-root-access\napt_install ufw\nufw allow 2222/tcp\nufw allow 80/tcp\nufw allow 443/tcp\nufw allow 8000/tcp\nufw allow 6001/tcp\nufw allow 6002/tcp\nufw default deny incoming\nufw default allow outgoing\nufw --force enable\nufw status verbose'
+    expected=$'resolve\ncheck-root-access\napt_install ufw\nufw show added\nufw allow 2222/tcp\nufw allow 80/tcp\nufw allow 443/tcp\nufw allow 8000/tcp\nufw allow 6001/tcp\nufw allow 6002/tcp\nufw default deny incoming\nufw default allow outgoing\nufw --force enable\nufw status verbose'
     [[ "$(cat "$COMMAND_LOG")" == "$expected" ]]
 }
 
@@ -84,7 +90,7 @@ teardown() {
     export MOCK_UFW_FAIL_PORT=2200
     run bash "$TEST_TMP/modules/04-ufw-setup.sh"
     [[ "$status" -ne 0 ]]
-    [[ "$(cat "$COMMAND_LOG")" == $'resolve\ncheck-root-access\nufw allow 2222/tcp\nufw allow 2200/tcp' ]]
+    [[ "$(cat "$COMMAND_LOG")" == $'resolve\ncheck-root-access\nufw show added\nufw allow 2222/tcp\nufw allow 2200/tcp' ]]
 }
 
 @test "UFW makes no changes when root SSH access check fails" {
@@ -92,6 +98,44 @@ teardown() {
     run bash "$TEST_TMP/modules/04-ufw-setup.sh"
     [[ "$status" -ne 0 ]]
     [[ "$(cat "$COMMAND_LOG")" == $'resolve\ncheck-root-access' ]]
+}
+
+@test "UFW refuses saved source deny before a later global allow while inactive" {
+    export MOCK_UFW_ADDED=$'Added user rules (see ufw status for running firewall):\nufw deny from 192.0.2.10 to any port 2222 proto tcp\nufw allow 2222/tcp'
+    run bash "$TEST_TMP/modules/04-ufw-setup.sh"
+    [[ "$status" -ne 0 ]]
+    [[ "$output" == *"manual review; leaving UFW unchanged"* ]]
+    [[ "$(cat "$COMMAND_LOG")" == $'resolve\ncheck-root-access\nufw show added' ]]
+}
+
+@test "UFW refuses general, range, interface, and unknown-profile inbound blocks" {
+    local rule
+    for rule in \
+        'ufw reject from 192.0.2.0/24' \
+        'ufw deny in on eth0 to any port 2200:2300 proto tcp' \
+        'ufw deny 2000:3000/tcp' \
+        'ufw deny OpenSSH' \
+        'ufw deny from 2001:db8::/32 to any port 2222 proto tcp'; do
+        : > "$COMMAND_LOG"
+        export MOCK_UFW_ADDED="$rule"
+        run bash "$TEST_TMP/modules/04-ufw-setup.sh"
+        [[ "$status" -ne 0 ]]
+        [[ "$(cat "$COMMAND_LOG")" == $'resolve\ncheck-root-access\nufw show added' ]]
+    done
+}
+
+@test "UFW preserves unrelated inbound, outbound, routed, and UDP denies" {
+    export MOCK_UFW_ADDED=$'ufw deny 25/tcp\nufw deny out 2222/tcp\nufw route deny to any port 2222\nufw deny 2222/udp\nufw deny from 192.0.2.1 to any port 53 proto udp'
+    run bash "$TEST_TMP/modules/04-ufw-setup.sh"
+    [[ "$status" -eq 0 ]]
+    grep -q '^ufw --force enable$' "$COMMAND_LOG"
+}
+
+@test "UFW refuses unreadable saved rules without rule changes" {
+    export MOCK_UFW_INSPECT_FAIL=1
+    run bash "$TEST_TMP/modules/04-ufw-setup.sh"
+    [[ "$status" -ne 0 ]]
+    [[ "$(cat "$COMMAND_LOG")" == $'resolve\ncheck-root-access\nufw show added' ]]
 }
 
 @test "fail2ban creates SSH jail with the complete resolved port override" {
