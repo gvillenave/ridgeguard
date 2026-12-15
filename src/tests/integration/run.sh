@@ -29,12 +29,13 @@ fi
 
 # --- Module 02: SSH key setup ---
 echo "Testing module 02 (ssh-key-setup)..."
-# authorized_keys is pre-populated, so it should skip
-output="$(bash modules/02-ssh-key-setup.sh 2>&1)"
-if echo "$output" | grep -q "already populated"; then
-    pass "02-ssh-key-setup (skips when keys exist)"
+# Existing keys must pass validation, not bypass it.
+if output="$(bash modules/02-ssh-key-setup.sh 2>&1)" && \
+   ssh-keygen -l -f /root/.ssh/authorized_keys >/dev/null 2>&1 && \
+   [[ "$(stat -c %a /root/.ssh/authorized_keys)" == 600 ]]; then
+    pass "02-ssh-key-setup (validates existing keys)"
 else
-    fail "02-ssh-key-setup" "did not detect existing keys"
+    fail "02-ssh-key-setup" "$output"
 fi
 
 # --- Module 03: SSH hardening ---
@@ -42,8 +43,9 @@ echo "Testing module 03 (ssh-hardening)..."
 if bash modules/03-ssh-hardening.sh 2>&1; then
     if grep -q "^PasswordAuthentication no$" /etc/ssh/sshd_config && \
        grep -q "^PubkeyAuthentication yes$" /etc/ssh/sshd_config && \
-       grep -q "^UsePAM no$" /etc/ssh/sshd_config && \
-       grep -q "^PermitRootLogin yes$" /etc/ssh/sshd_config; then
+       grep -q "^KbdInteractiveAuthentication no$" /etc/ssh/sshd_config && \
+       grep -q "^UsePAM yes$" /etc/ssh/sshd_config && \
+       grep -q "^PermitRootLogin prohibit-password$" /etc/ssh/sshd_config; then
         pass "03-ssh-hardening"
     else
         fail "03-ssh-hardening" "sshd_config not updated correctly"
@@ -55,7 +57,7 @@ fi
 # --- Module 03: Idempotency ---
 echo "Testing module 03 idempotency..."
 if bash modules/03-ssh-hardening.sh 2>&1; then
-    count="$(grep -c "PasswordAuthentication" /etc/ssh/sshd_config)"
+    count="$(grep -c "^PasswordAuthentication " /etc/ssh/sshd_config)"
     if [[ "$count" -eq 1 ]]; then
         pass "03-ssh-hardening (idempotent)"
     else
@@ -109,19 +111,34 @@ fi
 
 # --- Module 06: Fail2ban ---
 echo "Testing module 06 (fail2ban)..."
-if bash modules/06-fail2ban.sh 2>&1; then
-    if [[ -f /etc/fail2ban/jail.local ]] && grep -q "\[sshd\]" /etc/fail2ban/jail.local; then
+run_fail2ban_config_test() (
+    # This container has no systemd manager. The boot suite tests real sockets.
+    # Invoked by the child module through its exported shell function.
+    # shellcheck disable=SC2329
+    systemctl() {
+        if [[ "$1" == show && "$2" == ssh.socket ]]; then
+            echo not-found
+        elif [[ "$1" == enable || "$1" == restart ]] && [[ "$2" == fail2ban ]]; then
+            # The boot suite checks the real service. Do not suppress failures
+            # in the module's configuration writes.
+            return 0
+        else
+            command systemctl "$@"
+        fi
+    }
+    export -f systemctl
+    bash modules/06-fail2ban.sh
+)
+if run_fail2ban_config_test 2>&1; then
+    if [[ -f /etc/fail2ban/jail.local ]] && \
+       grep -q "\[sshd\]" /etc/fail2ban/jail.local && \
+       grep -qx 'port = 22' /etc/fail2ban/jail.d/99-ridgeguard-ssh.local; then
         pass "06-fail2ban (config written)"
     else
         fail "06-fail2ban" "jail.local not created correctly"
     fi
 else
-    # fail2ban service may not start in container, but config should be written
-    if [[ -f /etc/fail2ban/jail.local ]]; then
-        pass "06-fail2ban (config written, service skipped in container)"
-    else
-        fail "06-fail2ban" "script failed and no config written"
-    fi
+    fail "06-fail2ban" "module failed; configuration checks did not pass"
 fi
 
 # --- Module 07: Sysctl hardening ---

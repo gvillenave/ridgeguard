@@ -60,8 +60,12 @@ Internet
 
 #### S1. SSH Hardening (module 03)
 - Password authentication disabled globally, including sshd_config.d drop-ins
-- PAM disabled (removes password-based auth vectors entirely)
+- PAM enabled for account and session controls; password and keyboard-interactive authentication disabled
 - Public key authentication enforced
+- Candidate keys checked against effective algorithm, RSA-size, and revocation policy
+- Duplicate identities, binary key data, forced commands, and ambiguous expiry or hostname context cannot produce an administrative-access claim
+- The validated root key file must be first in the authorization search order
+- Conditional SSH policy requires the original client context through sudo
 - Configuration validated with `sshd -t` before applying; auto-rollback on failure
 - Backups created before modification
 
@@ -69,6 +73,7 @@ Internet
 - Default deny incoming, allow outgoing
 - Only ports 22, 80, 443 exposed
 - SSH allowed first to prevent lockout
+- Saved inbound SSH deny/reject conflicts stop setup without changes, including while UFW is inactive
 - Docker-specific UFW rules prevent containers from bypassing the firewall
 - DOCKER-USER chain blocks unsolicited inbound to container networks
 - Rate-limited logging for blocked Docker traffic
@@ -105,11 +110,11 @@ Internet
 
 ### Findings and Weaknesses
 
-#### F1. PermitRootLogin yes (MEDIUM)
+#### F1. Direct root SSH key access (MEDIUM)
 **File**: `modules/03-ssh-hardening.sh`
 **Issue**: Root login is permitted via SSH. While key-only, a compromised SSH key gives immediate root access with no privilege escalation step required.
 **Impact**: Eliminates defense-in-depth. An attacker with a stolen key gets root immediately rather than needing to escalate from an unprivileged user.
-**Mitigation**: Set `PermitRootLogin prohibit-password` (functionally equivalent for key auth but blocks root access if password auth is ever re-enabled) or `PermitRootLogin no` and require `sudo` escalation through the docker user.
+**Mitigation**: Setup now sets `PermitRootLogin prohibit-password`. This blocks root password authentication even if global password authentication is later enabled. Direct root key access remains available for server managers. Set `PermitRootLogin no` and use `sudo` if that access is not needed.
 
 #### F2. Passwordless sudo for docker user (MEDIUM)
 **File**: `modules/11-docker-user.sh`
@@ -324,7 +329,7 @@ VLOW likelihood|              |              | T5,T6,T9      | T2
 | R1 | D1 | Pin Dokploy version, verify checksum, do not pipe curl to sh as root | Dokploy |
 | R2 | D2 | Document that Dokploy requires system Docker and negates rootless isolation. Consider a separate server. | Dokploy |
 | R3 | D3 | Add firewall rule to restrict port 3000 to operator IP during initial setup | Dokploy |
-| R4 | F1 | Change `PermitRootLogin` to `prohibit-password` or `no` | Both |
+| R4 | F1 | Set `PermitRootLogin no` if direct root access is not needed; verify non-root access first | Both |
 | R5 | F2 | Restrict sudo to necessary commands or add password requirement | Both |
 
 ### Priority 2 — Defense in Depth

@@ -3,49 +3,99 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../lib/common.sh"
+source "$SCRIPT_DIR/../lib/ssh.sh"
 
 require_root
+ssh_check_root_access --pending-hardening
 
 SSHD_CONFIG="/etc/ssh/sshd_config"
 
 info "Hardening SSH configuration..."
 
-backup_file "$SSHD_CONFIG"
+FILES=("$SSHD_CONFIG")
+BACKUPS=()
+for dropin in /etc/ssh/sshd_config.d/*.conf; do
+    [[ -f "$dropin" ]] && FILES+=("$dropin")
+done
 
-# Set the required directives
-set_sshd_option "PasswordAuthentication" "no" "$SSHD_CONFIG"
-set_sshd_option "PubkeyAuthentication" "yes" "$SSHD_CONFIG"
-set_sshd_option "UsePAM" "no" "$SSHD_CONFIG"
-set_sshd_option "PermitRootLogin" "yes" "$SSHD_CONFIG"
-
-# Handle drop-in configs that may override our settings
-DROPIN_DIR="/etc/ssh/sshd_config.d"
-if [[ -d "$DROPIN_DIR" ]]; then
-    for dropin in "$DROPIN_DIR"/*.conf; do
-        [[ -f "$dropin" ]] || continue
-
-        if grep -qE '^\s*PasswordAuthentication\s+yes' "$dropin" 2>/dev/null; then
-            warn "Overriding PasswordAuthentication in $dropin"
-            backup_file "$dropin"
-            set_sshd_option "PasswordAuthentication" "no" "$dropin"
-        fi
-    done
+# Refuse include paths that this module cannot safely reconcile.
+if ! ssh_standard_include_config; then
+    error "Unsupported SSH Include or directive syntax; no configuration changed"
+    error "Use only unquoted Include /etc/ssh/sshd_config.d/*.conf in $SSHD_CONFIG"
+    exit 1
 fi
+
+WORK_DIR="$(mktemp -d)"
+WRITES_STARTED=0
+COMMITTED=0
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ "$WRITES_STARTED" == 1 && "$COMMITTED" == 0 ]]; then
+        for index in "${!FILES[@]}"; do
+            if cp "${BACKUPS[$index]}" "${FILES[$index]}"; then
+                warn "Restored ${FILES[$index]}"
+            else
+                error "Restore failed: copy ${BACKUPS[$index]} to ${FILES[$index]}"
+                status=1
+            fi
+        done
+    fi
+    for index in "${!FILES[@]}"; do
+        rm -f "$WORK_DIR/$index"
+    done
+    rmdir "$WORK_DIR"
+    exit "$status"
+}
+trap cleanup EXIT
+
+# Put global policy before Include and Match. Remove conflicting directives,
+# including Match overrides and the legacy keyboard-interactive alias.
+for index in "${!FILES[@]}"; do
+    file="${FILES[$index]}"
+    backup="$(mktemp "${file}.bak.$(date +%Y%m%d-%H%M%S).XXXXXX")"
+    cp "$file" "$backup"
+    info "Backed up $file -> $backup"
+    BACKUPS+=("$backup")
+    temporary="$WORK_DIR/$index"
+    : > "$temporary"
+    if [[ "$file" == "$SSHD_CONFIG" ]]; then
+        cat > "$temporary" <<'EOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+UsePAM yes
+PermitRootLogin prohibit-password
+EOF
+    fi
+    awk '
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            split(line, fields, /[[:space:]=]+/)
+            if (tolower(fields[1]) !~ /^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|pubkeyauthentication|usepam|permitrootlogin)$/) {
+                print
+            }
+        }
+    ' "$file" >> "$temporary"
+done
+WRITES_STARTED=1
+for index in "${!FILES[@]}"; do
+    cat "$WORK_DIR/$index" > "${FILES[$index]}"
+done
 
 # Ensure privilege separation directory exists (required by sshd -t)
 mkdir -p /run/sshd
 
 # Validate configuration
 info "Validating sshd configuration..."
-if sshd -t 2>&1; then
-    success "SSH hardening applied (sshd will be restarted later)"
-else
+if ! sshd -t 2>&1; then
     error "sshd configuration validation failed! Restoring backup..."
-    # Find the most recent backup
-    latest_backup="$(find "$(dirname "$SSHD_CONFIG")" -maxdepth 1 -name "$(basename "$SSHD_CONFIG").bak.*" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)"
-    if [[ -n "$latest_backup" ]]; then
-        cp "$latest_backup" "$SSHD_CONFIG"
-        warn "Restored $SSHD_CONFIG from $latest_backup"
-    fi
     exit 1
 fi
+if ! ssh_check_root_access --hardened; then
+    error "Root SSH access preflight failed after hardening; restoring backup"
+    exit 1
+fi
+COMMITTED=1
+success "SSH hardening applied (sshd will be restarted later)"

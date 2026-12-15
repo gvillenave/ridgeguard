@@ -26,7 +26,7 @@ jobs:
       - name: Install BATS
         run: sudo apt-get install -y bats
       - name: Run BATS tests
-        run: bats src/tests/unit/*.bats
+        run: bats --print-output-on-failure src/tests/unit/*.bats
 
   integration:
     name: Docker Integration Tests
@@ -39,6 +39,26 @@ jobs:
       - name: Run integration tests
         run: docker run --rm ridgeguard-test
 
+  ssh-login:
+    name: Root SSH Login Regression
+    runs-on: ubuntu-latest
+    needs: [shellcheck, bats]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test fresh root authentication
+        run: bash src/tests/ssh-login/run.sh
+
+  ssh-boot:
+    name: Root SSH Boot Regression
+    runs-on: ubuntu-latest
+    needs: [shellcheck, bats]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test socket and service access across two boots
+        run: bash src/tests/ssh-boot/run.sh
+      - name: Test saved SSH firewall conflicts
+        run: bash src/tests/ssh-firewall/run.sh
+
   pentest:
     name: Penetration Tests
     runs-on: ubuntu-latest
@@ -46,9 +66,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Run penetration tests
-        working-directory: src/tests/pentest
         run: |
-          docker compose up --build --abort-on-container-exit --exit-code-from attacker 2>&1 | tee /tmp/pentest-output.log
+          bash src/tests/pentest/run.sh 2>&1 | tee /tmp/pentest-output.log
       - name: Post failure logs to PR
         if: failure() && github.event_name == 'pull_request'
         env:
@@ -65,7 +84,3 @@ jobs:
           </details>
           EOF
           )"
-      - name: Cleanup
-        if: always()
-        working-directory: src/tests/pentest
-        run: docker compose down -v

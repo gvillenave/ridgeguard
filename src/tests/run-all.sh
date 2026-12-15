@@ -66,6 +66,27 @@ if command -v docker &>/dev/null; then
         echo "Integration: FAILED (build error)"
         FAILURES=$((FAILURES + 1))
     fi
+    run_section "Root SSH Login Regression"
+    if bash "$SCRIPT_DIR/ssh-login/run.sh"; then
+        echo "Root SSH login: PASSED"
+    else
+        echo "Root SSH login: FAILED"
+        FAILURES=$((FAILURES + 1))
+    fi
+    run_section "Root SSH Boot Regression"
+    if bash "$SCRIPT_DIR/ssh-boot/run.sh"; then
+        echo "Root SSH boot: PASSED"
+    else
+        echo "Root SSH boot: FAILED"
+        FAILURES=$((FAILURES + 1))
+    fi
+    run_section "SSH Firewall Regression"
+    if bash "$SCRIPT_DIR/ssh-firewall/run.sh"; then
+        echo "SSH firewall: PASSED"
+    else
+        echo "SSH firewall: FAILED"
+        FAILURES=$((FAILURES + 1))
+    fi
 else
     echo "Docker not available — skipping integration tests"
     echo "Run integration tests with: docker build -t ridgeguard-test -f tests/integration/Dockerfile . && docker run --rm ridgeguard-test"
@@ -75,18 +96,17 @@ fi
 run_section "Penetration Tests"
 
 if command -v docker &>/dev/null && docker compose version &>/dev/null 2>&1; then
-    echo "Running pentest suite (attacker + target containers)..."
+    echo "Running pentest suite on SSH ports 22 and 2222..."
     PENTEST_DIR="$SCRIPT_DIR/pentest"
-    if (cd "$PENTEST_DIR" && docker compose up --build --abort-on-container-exit --exit-code-from attacker 2>&1); then
+    if bash "$PENTEST_DIR/run.sh"; then
         echo "Pentest: PASSED"
     else
         echo "Pentest: FAILED"
         FAILURES=$((FAILURES + 1))
     fi
-    (cd "$PENTEST_DIR" && docker compose down -v 2>/dev/null) || true
 else
     echo "Docker Compose not available — skipping penetration tests"
-    echo "Run with: cd tests/pentest && docker compose up --build --abort-on-container-exit --exit-code-from attacker"
+    echo "Run with: bash tests/pentest/run.sh"
 fi
 
 # --- Summary ---
