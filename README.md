@@ -32,7 +32,7 @@ Automated toolset for bootstrapping a fresh Ubuntu 26.04 server with security ha
 
 ### From .deb package
 
-Download the latest `.deb` from [GitHub Releases](https://github.com/cedarcipher/ridgeguard/releases) and install:
+Download the latest `.deb` from GitHub Releases and install:
 
 ```bash
 sudo dpkg -i ridgeguard_*.deb
@@ -42,7 +42,7 @@ sudo ridgeguard
 ### From source
 
 ```bash
-git clone https://github.com/cedarcipher/ridgeguard.git
+git clone https://github.com/gvillenave/ridgeguard.git
 cd ridgeguard/src
 sudo bash setup.sh
 ```
